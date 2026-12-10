@@ -37,6 +37,7 @@ from rich.progress import (
 from deweypy.context import MainContext, main_context
 from deweypy.download.errors import potentially_augment_error
 from deweypy.download.retries import (
+    DEFAULT_RETRY_CONFIG,
     RetryConfig,
     format_retry_message,
     get_retry_info,
@@ -52,6 +53,8 @@ from deweypy.user_agent import USER_AGENT
 
 if TYPE_CHECKING:
     import ssl  # pragma: no cover
+
+    from tenacity import RetryCallState  # pragma: no cover
 
 
 class DatasetDownloader:
@@ -294,10 +297,11 @@ class DatasetDownloader:
         while True:
             rprint(f"Fetching page {current_page_number}...")
             next_query_params = query_params | {"page": current_page_number}
-            data_response = api_request(
-                "GET", f"{self.base_url}/files", params=next_query_params
+            response_data = _fetch_files_page(
+                f"{self.base_url}/files",
+                params=next_query_params,
+                retry_config=self.retry_config,
             )
-            response_data = data_response.json()
             total_pages: int = response_data["total_pages"]
             rprint(f"Fetched page {current_page_number}...")
 
@@ -505,6 +509,34 @@ def make_client(
     )
 
 
+def _fetch_files_page(
+    path: str,
+    *,
+    params: dict[str, Any],
+    retry_config: RetryConfig = DEFAULT_RETRY_CONFIG,
+    client: httpx.Client | None = None,
+) -> GetFilesDict:
+    """Fetch one page of the file listing, retrying transient failures.
+
+    Rate limits (429), server errors (5xx) and network errors are retried.
+    """
+
+    def print_retry(retry_state: RetryCallState) -> None:
+        attempt, exception = get_retry_info(retry_state)
+        reason = type(exception).__name__
+        if isinstance(exception, httpx.HTTPStatusError):
+            reason = f"HTTP {exception.response.status_code}"
+        rprint(
+            f"[yellow]Fetching page {params['page']} failed ({reason}). Retry "
+            f"{attempt + 1}/{retry_config.max_attempts} in "
+            f"{retry_state.upcoming_sleep:.0f}s...[/yellow]"
+        )
+
+    retrying = sync_retrying(retry_config).copy(before_sleep=print_retry)
+    response = retrying(api_request, "GET", path, params=params, client=client)
+    return cast(GetFilesDict, response.json())
+
+
 def get_dataset_files(
     dataset_id: str,
     *,
@@ -534,13 +566,11 @@ def get_dataset_files(
         if partition_key_before:
             query_params["partition_key_before"] = partition_key_before
 
-        response = api_request(
-            "GET",
+        files_data = _fetch_files_page(
             f"/v1/external/data/{dataset_id}/files",
             params=query_params,
             client=client,
         )
-        files_data: GetFilesDict = response.json()
 
         all_files.extend(files_data["download_links"])
 

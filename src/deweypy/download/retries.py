@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import TYPE_CHECKING
 
 import httpx
@@ -45,12 +48,15 @@ class RetryConfig:
             Default is 10.
         base_delay_seconds: Base delay for exponential backoff. Default is 1.0.
         max_delay_seconds: Maximum delay between retries. Default is 120.0.
+        max_retry_after_seconds: Longest `Retry-After` from the server to wait for.
+            Default is 600.0.
         retryable_exceptions: Tuple of exception types that should trigger a retry.
     """
 
     max_attempts: int = 10
     base_delay_seconds: float = 1.0
     max_delay_seconds: float = 120.0
+    max_retry_after_seconds: float = 600.0
     retryable_exceptions: tuple[type[BaseException], ...] = RETRYABLE_EXCEPTIONS
 
     def __post_init__(self) -> None:
@@ -76,6 +82,48 @@ def _is_retryable_exception(
     if isinstance(exception, httpx.HTTPStatusError):
         return is_retryable_status_code(exception.response.status_code)
     return isinstance(exception, config.retryable_exceptions)
+
+
+def get_retry_after_seconds(exception: BaseException | None) -> float | None:
+    """Read how long the server asked us to wait, if it did.
+
+    Args:
+        exception: The exception that the failed attempt raised.
+
+    Returns:
+        Seconds to wait from the response's `Retry-After` header (which is either a
+        number of seconds or an HTTP date), or `None` if it is missing or invalid.
+    """
+    if not isinstance(exception, httpx.HTTPStatusError):
+        return None
+    value = exception.response.headers.get("Retry-After", "").strip()
+    if value.isascii() and value.isdigit():
+        return float(value)
+    try:
+        retry_at = parsedate_to_datetime(value)
+    except ValueError:
+        return None
+    if retry_at.tzinfo is None:
+        retry_at = retry_at.replace(tzinfo=UTC)
+    return max(0.0, (retry_at - datetime.now(UTC)).total_seconds())
+
+
+def _wait_for_retry(config: RetryConfig) -> Callable[[RetryCallState], float]:
+    """Back off exponentially, but never retry before the server's `Retry-After`."""
+    backoff = wait_random_exponential(
+        multiplier=config.base_delay_seconds,
+        exp_base=2,
+        max=config.max_delay_seconds,
+    )
+
+    def wait(retry_state: RetryCallState) -> float:
+        _, exception = get_retry_info(retry_state)
+        retry_after = get_retry_after_seconds(exception) or 0.0
+        return max(
+            backoff(retry_state), min(retry_after, config.max_retry_after_seconds)
+        )
+
+    return wait
 
 
 def get_retry_info(retry_state: RetryCallState) -> tuple[int, BaseException | None]:
@@ -116,11 +164,7 @@ def sync_retrying(config: RetryConfig | None = None) -> Retrying:
 
     return Retrying(
         stop=stop_after_attempt(config.max_attempts),
-        wait=wait_random_exponential(
-            multiplier=config.base_delay_seconds,
-            exp_base=2,
-            max=config.max_delay_seconds,
-        ),
+        wait=_wait_for_retry(config),
         retry=retry_if_exception(lambda exc: _is_retryable_exception(exc, config)),
         reraise=True,
     )
@@ -148,11 +192,7 @@ def async_retrying(config: RetryConfig | None = None) -> AsyncRetrying:
 
     return AsyncRetrying(
         stop=stop_after_attempt(config.max_attempts),
-        wait=wait_random_exponential(
-            multiplier=config.base_delay_seconds,
-            exp_base=2,
-            max=config.max_delay_seconds,
-        ),
+        wait=_wait_for_retry(config),
         retry=retry_if_exception(lambda exc: _is_retryable_exception(exc, config)),
         reraise=True,
     )
