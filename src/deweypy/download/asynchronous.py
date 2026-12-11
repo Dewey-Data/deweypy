@@ -54,8 +54,12 @@ from rich.progress import (
 from deweypy.context import MainContext, main_context
 from deweypy.download.errors import potentially_augment_error
 from deweypy.download.links import (
+    IDENTITY_ENCODING_HEADERS,
     MAX_LINK_REFRESHES,
-    find_link,
+    AmbiguousFileNameError,
+    AsyncFreshLinkCache,
+    check_download_response,
+    check_downloaded_size,
     is_refused_link_error,
     partial_file_path,
 )
@@ -191,7 +195,7 @@ def make_async_client(
 class DownloadSingleFileInfo:
     link: str
     original_file_name: str
-    file_size_bytes: int
+    file_size_bytes: int | None
     new_file_path: AsyncPath
     page_num: int
     record_num: int
@@ -209,7 +213,7 @@ class DownloadSingleFileResult:
 class MessageProgressAddTask:
     key: str
     message: str
-    total: int
+    total: int | None
     filename: str
 
 
@@ -295,6 +299,7 @@ class AsyncDatasetDownloader:
             max_retries if max_retries is not None else self.DEFAULT_MAX_RETRIES
         )
         self.retry_config = RetryConfig(max_attempts=_max_retries)
+        self._fresh_links = AsyncFreshLinkCache()
 
     @property
     def context(self) -> MainContext:
@@ -513,6 +518,8 @@ class AsyncDatasetDownloader:
         total_pages: int | None = None
 
         page_to_records_needing_fetch: dict[int, set[int]] = {}
+        # Where each listed file is being saved, to refuse a second file for a path.
+        claimed_paths: dict[str, str] = {}
 
         def has_more_pages_to_fetch() -> bool | None:
             if total_pages is None:
@@ -616,9 +623,23 @@ class AsyncDatasetDownloader:
             for raw_link_info in batch["download_links"]:
                 link = raw_link_info["link"]
                 original_file_name = raw_link_info["file_name"]
-                file_size_bytes = raw_link_info["file_size_bytes"]
+                file_size_bytes = raw_link_info.get("file_size_bytes")
                 new_file_name = original_file_name
                 new_file_path = AsyncPath(_download_directory / new_file_name)
+
+                # Two listed files can't be written to one path. The first one
+                # listed is downloaded; a later one stops the run with an error,
+                # as any other failed file does in this client.
+                if (claimed_by := claimed_paths.get(str(new_file_path))) is not None:
+                    raise AmbiguousFileNameError(
+                        f"Not downloading {original_file_name} (page "
+                        f"{current_page_number}): {claimed_by} is already being "
+                        f"saved to {new_file_path}. The listing has more than one "
+                        "file with that name."
+                    )
+                claimed_paths[str(new_file_path)] = (
+                    f"{original_file_name} (page {current_page_number})"
+                )
 
                 await work_queue.put(
                     MessageFetchFile(
@@ -689,7 +710,11 @@ class AsyncDatasetDownloader:
             existing_file_stats = await new_file_path.stat()
             existing_file_stats = cast(stat_result, existing_file_stats)
             file_size_bytes_from_existing_file = existing_file_stats.st_size
-            if file_size_bytes_from_existing_file != file_size_bytes:
+            # Without a listed size, an existing file is taken as complete.
+            if (
+                file_size_bytes is not None
+                and file_size_bytes_from_existing_file != file_size_bytes
+            ):
                 await log_queue.put(
                     Log(
                         f"[yellow](page_num={page_num}, record_num={record_num}) File size "
@@ -709,11 +734,11 @@ class AsyncDatasetDownloader:
                     )
                 )
                 await log_queue.put(
-                    UpdateProgress(key=queue_key, advance=file_size_bytes)
+                    UpdateProgress(key=queue_key, advance=file_size_bytes or 0)
                 )
                 await log_queue.put(RemoveProgress(key=queue_key))
                 await log_queue.put(
-                    UpdateProgress(key=overall_queue_key, advance=file_size_bytes)
+                    UpdateProgress(key=overall_queue_key, advance=file_size_bytes or 0)
                 )
                 return DownloadSingleFileResult(
                     original_file_name=original_file_name,
@@ -757,10 +782,17 @@ class AsyncDatasetDownloader:
                             f"one...[/yellow]"
                         )
                     )
-                    fresh_link = await self._fetch_fresh_link(
-                        client_for_dewey=client_for_dewey,
+
+                    async def fetch_page(page_num: int) -> GetFilesDict:
+                        return await self._fetch_files_page(
+                            client_for_dewey=client_for_dewey, page_num=page_num
+                        )
+
+                    fresh_link = await self._fresh_links.fresh_link(
                         page_num=page_num,
                         file_name=original_file_name,
+                        refused_link=link_to_use,
+                        fetch_page=fetch_page,
                     )
                     if fresh_link is None:
                         raise
@@ -849,7 +881,8 @@ class AsyncDatasetDownloader:
         """Download `final_url` to `part_path`, retrying transient failures.
 
         Raises `httpx.HTTPStatusError` for an error response, which is never written
-        to `part_path`.
+        to `part_path`, and `UnexpectedDownloadResponseError` for a response that
+        isn't the whole file.
         """
         AddProgress = MessageProgressAddTask
         UpdateProgress = MessageProgressUpdateTask
@@ -863,6 +896,7 @@ class AsyncDatasetDownloader:
             # Reset progress tracking for each attempt.
             file_amount_advanced_here: int = 0
             total_amount_advanced_here: int = 0
+            bytes_written: int = 0
             has_progress_started: bool = False
 
             with attempt:
@@ -886,20 +920,24 @@ class AsyncDatasetDownloader:
                     async with client_for_file_platform.stream(
                         "GET",
                         final_url,
+                        headers=IDENTITY_ENCODING_HEADERS,
                         follow_redirects=True,
                         timeout=httpx.Timeout(300.0),
                     ) as r:
                         # Check the status before writing anything: an error page
-                        # (an expired link, a 5xx) is not the file.
-                        r.raise_for_status()
+                        # (an expired link, a 5xx) or a partial response is not
+                        # the file.
+                        check_download_response(r)
+                        # Write the bytes as stored, without decoding any
+                        # `Content-Encoding`, so the file matches its listed size.
                         async with aiofiles.open(part_path, "wb") as f:
-                            async for raw_bytes in r.aiter_bytes(
+                            async for raw_bytes in r.aiter_raw(
                                 chunk_size=self.buffer_chunk_size
                             ):
                                 bytes_downloaded_so_far = r.num_bytes_downloaded
 
                                 if not has_progress_started:
-                                    total_file_size_bytes_to_use_here: int = (
+                                    total_file_size_bytes_to_use_here: int | None = (
                                         file_size_bytes
                                     )
                                     # Get the Content-Length header from the response.
@@ -923,6 +961,7 @@ class AsyncDatasetDownloader:
                                     has_progress_started = True
 
                                 await f.write(raw_bytes)
+                                bytes_written += len(raw_bytes)
 
                                 file_advanced: int = (
                                     bytes_downloaded_so_far - file_amount_advanced_here
@@ -941,6 +980,11 @@ class AsyncDatasetDownloader:
                                     )
                                 )
                                 total_amount_advanced_here += total_advanced
+                    check_downloaded_size(
+                        file_name=original_file_name,
+                        expected_size=file_size_bytes,
+                        received_size=bytes_written,
+                    )
                 except Exception:
                     # Roll back progress on failure.
                     if has_progress_started:
@@ -961,14 +1005,13 @@ class AsyncDatasetDownloader:
                     if has_progress_started:
                         await log_queue.put(RemoveProgress(key=queue_key))
 
-    async def _fetch_fresh_link(
+    async def _fetch_files_page(
         self,
         *,
         client_for_dewey: AsyncClientType,
         page_num: int,
-        file_name: str,
-    ) -> str | None:
-        """Get a new link for `file_name` from its page of the file listing."""
+    ) -> GetFilesDict:
+        """Fetch one page of the file listing again, for fresh links."""
         response: httpx.Response | None = None
         async for attempt in async_retrying(self.retry_config):
             with attempt:
@@ -980,7 +1023,7 @@ class AsyncDatasetDownloader:
                     client=client_for_dewey,
                 )
         assert response is not None, "Expected response after retry loop"
-        return find_link(cast(GetFilesDict, response.json()), file_name)
+        return cast(GetFilesDict, response.json())
 
     def _files_query_params(self) -> dict[str, Any]:
         query_params: dict[str, Any] = {}

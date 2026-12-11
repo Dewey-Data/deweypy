@@ -193,7 +193,9 @@ def download(
         skip_existing=skip_existing,
         max_retries=max_retries,
     )
-    downloader.download()
+    summary = downloader.download()
+    if summary.failed_downloads:
+        raise typer.Exit(code=1)
 
 
 @app.command()
