@@ -61,7 +61,7 @@ from deweypy.download.links import (
     check_download_response,
     check_downloaded_size,
     is_refused_link_error,
-    keep_existing_mode,
+    partial_file_opener,
     partial_file_path,
     safe_download_error,
 )
@@ -816,7 +816,6 @@ class AsyncDatasetDownloader:
                     if fresh_link is None:
                         raise
                     link_to_use = fresh_link
-            keep_existing_mode(part_path, new_file_path)
             await part_path.replace(new_file_path)
         except Exception as e:
             failure = safe_download_error(original_file_name, e)
@@ -955,7 +954,11 @@ class AsyncDatasetDownloader:
                         check_download_response(r)
                         # Write the bytes as stored, without decoding any
                         # `Content-Encoding`, so the file matches its listed size.
-                        async with aiofiles.open(part_path, "wb") as f:
+                        async with aiofiles.open(
+                            part_path,
+                            "wb",
+                            opener=partial_file_opener(info.new_file_path),
+                        ) as f:
                             async for raw_bytes in r.aiter_raw(
                                 chunk_size=self.buffer_chunk_size
                             ):

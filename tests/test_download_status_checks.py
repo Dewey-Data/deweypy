@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import gzip
+import logging
 import os
 import stat
+import subprocess
+import sys
 import threading
 import traceback
 from collections.abc import AsyncIterator, Callable, Iterator
@@ -794,20 +797,25 @@ def exception_texts(exception: BaseException) -> list[str]:
     return texts
 
 
-def test_redact_urls_removes_query_strings_and_fragments() -> None:
+def test_redact_urls_keeps_only_the_scheme_and_host() -> None:
+    # Links carry a secret in the query string, a signature, or an ID in the path
+    # (`/api/v1/downloads/<id>/link`), so nothing after the host is kept.
     text = (
         f"Server error '503 Service Unavailable' for url '{LINK}'\n"
         "and https://bucket.example.com/key.parquet?X-Amz-Signature=abc#frag "
-        "but not https://example.com/plain"
+        "and https://api.example.com/api/v1/downloads/"
+        "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0/link "
+        "and https://example.com"
     )
 
     redacted = redact_urls(text)
 
     assert redacted == (
         "Server error '503 Service Unavailable' for url "
-        "'https://downloads.deweydata.io/v1/files/some-file?<redacted>'\n"
-        "and https://bucket.example.com/key.parquet?<redacted> "
-        "but not https://example.com/plain"
+        "'https://downloads.deweydata.io/<redacted>'\n"
+        "and https://bucket.example.com/<redacted> "
+        "and https://api.example.com/<redacted> "
+        "and https://example.com"
     )
 
 
@@ -1126,11 +1134,11 @@ def test_a_link_refused_long_after_its_page_was_fetched_fetches_it_again() -> No
     assert refresh(FRESH_LINK) == f"{FRESH_LINK}2"
     assert fetches == [1, 1]
 
-    # Refused again straight after that fetch: the page is given up on.
+    # Refused again straight after that fetch: that file fails without fetching
+    # the page again, but the page isn't given up on for its other files.
     with pytest.raises(LinkRefreshError):
         refresh(f"{FRESH_LINK}2")
-    with pytest.raises(LinkRefreshError):
-        refresh(LINK)
+    assert refresh(LINK) == f"{FRESH_LINK}2"
     assert fetches == [1, 1]
 
 
@@ -1144,3 +1152,144 @@ def test_speed_test_error_has_no_url_secret() -> None:
 
     assert "HTTP 503" in str(excinfo.value)
     assert_no_secret(*exception_texts(excinfo.value))
+
+
+@respx.mock
+def test_one_refused_fresh_link_doesnt_fail_the_pages_other_files(
+    download_many: DownloadMany, tmp_path: Path
+) -> None:
+    # Only the listing being denied says the key lost access; one file's fresh
+    # link being refused says something about that file.
+    items = six_files()
+    for index, (link, _name, _size) in enumerate(items):
+        respx.get(link).respond(403)
+        fresh_link = link.replace("secret=first", "secret=fresh")
+        if index == 0:
+            respx.get(fresh_link).respond(403)
+        else:
+            respx.get(fresh_link).respond(200, content=CONTENT)
+    listing = respx.get(FILES_URL).mock(
+        return_value=files_page_of(
+            [
+                {
+                    "link": link.replace("secret=first", "secret=fresh"),
+                    "file_name": name,
+                    "file_size_bytes": size,
+                }
+                for link, name, size in items
+            ]
+        )
+    )
+
+    results = download_many(tmp_path, items)
+
+    assert results.count(True) == 5
+    assert results[0] is False
+    assert listing.call_count == 1
+
+
+# --- The temporary file of a replaced file is never wider than the file ------------
+
+
+class ModeCheckingStream(httpx.SyncByteStream, httpx.AsyncByteStream):
+    """A body that records the temporary file's mode once its first bytes are
+    written."""
+
+    def __init__(self, directory: Path) -> None:
+        self.directory = directory
+        self.modes: list[int] = []
+
+    def _record(self) -> None:
+        for path in self.directory.iterdir():
+            if path.name.endswith(".part"):
+                self.modes.append(stat.S_IMODE(path.stat().st_mode))
+
+    def __iter__(self) -> Iterator[bytes]:
+        yield CONTENT[:100]
+        self._record()
+        yield CONTENT[100:]
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield CONTENT[:100]
+        self._record()
+        yield CONTENT[100:]
+
+
+@respx.mock
+@pytest.mark.parametrize(("existing_mode", "expected"), [(0o600, 0o600), (None, 0o644)])
+def test_temporary_file_has_the_final_mode_before_any_data(
+    download: Download,
+    tmp_path: Path,
+    umask_022: None,
+    existing_mode: int | None,
+    expected: int,
+) -> None:
+    if existing_mode is not None:
+        existing = tmp_path / FILE_NAME
+        existing.write_bytes(b"older")
+        existing.chmod(existing_mode)
+    stream = ModeCheckingStream(tmp_path)
+    respx.get(LINK).mock(
+        return_value=httpx.Response(
+            200, headers={"Content-Length": str(len(CONTENT))}, stream=stream
+        )
+    )
+
+    assert download(tmp_path) is True
+    assert stream.modes == [expected]
+    assert stat.S_IMODE((tmp_path / FILE_NAME).stat().st_mode) == expected
+
+
+# --- No URL in logs or tracebacks ---------------------------------------------------
+
+
+@respx.mock
+@pytest.mark.parametrize("httpx_level", [None, logging.INFO, logging.DEBUG])
+def test_http_logs_have_no_url_secret(
+    download: Download,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    httpx_level: int | None,
+) -> None:
+    # httpx logs each request's URL at INFO. With the root logger at DEBUG, and even
+    # with httpx's own logger turned up, no URL secret reaches the logs.
+    caplog.set_level(logging.DEBUG)
+    if httpx_level is not None:
+        caplog.set_level(httpx_level, logger="httpx")
+        caplog.set_level(httpx_level, logger="httpcore")
+    respx.get(LINK).respond(403)
+    respx.get(FILES_URL).mock(return_value=files_page(FRESH_LINK))
+    respx.get(FRESH_LINK).respond(200, content=CONTENT)
+
+    assert download(tmp_path) is True
+    assert_no_secret(caplog.text, *(r.getMessage() for r in caplog.records))
+
+
+def test_cli_traceback_shows_no_url_secret(tmp_path: Path) -> None:
+    # A failed `speed-test` ends in Typer's traceback, which must not print the
+    # frames' local variables (the link is one of them).
+    env = os.environ | {
+        "DEWEY_API_KEY": "dw_0123456789abcdef0123456789abcdef",
+        "DEWEY_DOWNLOAD_DIRECTORY": str(tmp_path),
+        "COLUMNS": "200",
+    }
+    env.pop("_TYPER_STANDARD_TRACEBACK", None)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "deweypy",
+            "speed-test",
+            "http://127.0.0.1:9/v1/files/some-file?secret=first",
+            "1",
+        ],
+        input="\n",
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=60,
+    )
+
+    assert result.returncode != 0
+    assert "Traceback" in result.stdout + result.stderr, "Pre-condition"
+    assert_no_secret(result.stdout, result.stderr)

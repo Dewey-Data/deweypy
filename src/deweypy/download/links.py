@@ -19,28 +19,29 @@ from deweypy.download.types import DownloadItemDict, GetFilesDict
 MAX_LINK_REFRESHES: int = 2
 
 # A fresh link refused this soon after its page was fetched wasn't refused for being
-# old: the key has probably been revoked or lost access to the data.
+# old, so fetching the page again for that file wouldn't help.
 FRESH_LINK_REFUSED_WINDOW_SECONDS: float = 600.0
 
 # Ask for the stored bytes as they are, with no compression added on the way, so the
 # saved file matches the size in the file listing.
 IDENTITY_ENCODING_HEADERS: dict[str, str] = {"Accept-Encoding": "identity"}
 
-# A URL's query string and fragment, which carry a download link's secret or a
-# storage URL's signature.
+# Everything in a URL after its scheme and host: the path, query string and
+# fragment, which carry a download link's ID or secret or a storage URL's signature.
 _URL_SECRET_PATTERN: Final = re.compile(
-    r"(?P<base>\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s'\"<>?#]*)[?#][^\s'\"<>]*"
+    r"(?P<base>\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s'\"<>/?#]+)[/?#][^\s'\"<>]*"
 )
 
 
 def redact_urls(text: str) -> str:
-    """`text` with the query string and fragment of every URL in it replaced.
+    """`text` with every URL in it cut down to its scheme and host.
 
-    Download links carry their secret in the query string, and the storage URLs
-    they redirect to carry a signature there, so neither may be printed or put in
-    an exception's message.
+    Download links carry a secret in the query string or an ID in the path
+    (`/api/v1/downloads/<id>/link`), and the storage URLs they redirect to carry a
+    signature, so no part after the host may be printed or put in an exception's
+    message.
     """
-    return _URL_SECRET_PATTERN.sub(r"\g<base>?<redacted>", text)
+    return _URL_SECRET_PATTERN.sub(r"\g<base>/<redacted>", text)
 
 
 def describe_error(exception: BaseException) -> str:
@@ -108,20 +109,34 @@ def partial_file_path[P: PurePath](path: P) -> P:
     return path.with_name(f".deweypy-{uuid.uuid4().hex}.part")
 
 
-def keep_existing_mode(
-    part_path: str | os.PathLike[str], path: str | os.PathLike[str]
-) -> None:
-    """Give `part_path` the permission bits of the file at `path`, if there is one.
+def partial_file_opener(
+    path: str | os.PathLike[str],
+) -> Callable[[str, int], int]:
+    """An `opener` for `open()` that creates a temporary file for `path` with the
+    permission bits `path` has now, before any data is written to it.
 
     Replacing a file shouldn't loosen or tighten who can read it, so a file saved
-    as 0600 stays 0600. A new file keeps the mode it was created with, which
-    follows the umask.
+    as 0600 is replaced by a temporary file that is 0600 from the start, and stays
+    0600 once renamed. A new file is created as before, following the umask.
     """
     try:
-        mode = os.stat(path).st_mode
+        existing_mode: int | None = stat.S_IMODE(os.stat(path).st_mode)
     except FileNotFoundError:
-        return
-    os.chmod(part_path, stat.S_IMODE(mode))
+        existing_mode = None
+
+    def opener(file: str, flags: int) -> int:
+        if existing_mode is None:
+            return os.open(file, flags, 0o666)
+        # Owner-only until the exact mode is set, so the umask can't widen it.
+        fd = os.open(file, flags, 0o600)
+        try:
+            os.fchmod(fd, existing_mode)
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+    return opener
 
 
 def is_refused_link_error(exception: BaseException) -> bool:
@@ -209,16 +224,16 @@ class _FreshLinkPages:
         item = find_listed_file(page, file_name)
         if item is None or item["link"] != refused_link:
             return self._checked_link(item, file_name, listed_modified_at)
-        # The link that was refused already came from this fetch.
+        # The link that was refused already came from this fetch. If that was just
+        # now, the link wasn't refused for being old, and fetching the page again
+        # would only give the same link: this file fails. The page's other files
+        # still use their own links; only a denied listing stops them.
         if self._clock() - fetched_at < FRESH_LINK_REFUSED_WINDOW_SECONDS:
-            failure = (
-                f"Fresh links from page {page_num} of the file listing were refused "
-                "(HTTP 403) right after it was fetched, so the API key may have "
-                "been revoked or lost access to this data. The page's other files "
-                "won't fetch it again."
+            raise LinkRefreshError(
+                f"The fresh link for {file_name} was refused (HTTP 403) right after "
+                f"page {page_num} of the file listing was fetched, so fetching it "
+                "again wouldn't help."
             )
-            self._failures[page_num] = failure
-            raise LinkRefreshError(failure)
         return self._FETCH
 
     def fetched(
@@ -235,13 +250,24 @@ class _FreshLinkPages:
         )
 
     def fetch_failed(self, *, page_num: int, exception: BaseException) -> str:
-        failure = (
+        """Describe a failed fetch, and remember it for the page's other files if
+        the listing itself was denied (HTTP 401 or 403), as with a revoked key.
+        Any other failure, a 5xx after its retries say, isn't remembered."""
+        if isinstance(
+            exception, httpx.HTTPStatusError
+        ) and exception.response.status_code in (401, 403):
+            failure = (
+                f"Page {page_num} of the file listing was denied "
+                f"({describe_error(exception)}), so the API key may have been "
+                "revoked or lost access to this data. The page's other files won't "
+                "fetch it again."
+            )
+            self._failures[page_num] = failure
+            return failure
+        return (
             f"Couldn't fetch page {page_num} of the file listing for fresh links "
-            f"({describe_error(exception)}). The page's other files won't fetch it "
-            "again."
+            f"({describe_error(exception)})."
         )
-        self._failures[page_num] = failure
-        return failure
 
     @staticmethod
     def _checked_link(
@@ -267,9 +293,10 @@ class FreshLinkCache:
     otherwise fetch that page again on its own and run into the rate limit. Only one
     fetch per page is in flight at a time; the others wait for it and reuse it.
 
-    A page that can't be refreshed (the fetch fails, or its fresh links are refused
-    straight away, as with a revoked key) is remembered, and the page's other files
-    fail at once instead of each trying again.
+    A page whose listing is denied (HTTP 401 or 403, as with a revoked key) is
+    remembered, and the page's other files fail at once instead of each trying
+    again. A file whose fresh link is refused straight after the fetch fails on its
+    own, without fetching the page again.
     """
 
     def __init__(self, *, clock: Callable[[], float] = time.monotonic) -> None:

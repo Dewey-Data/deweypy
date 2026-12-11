@@ -46,7 +46,7 @@ from deweypy.download.links import (
     check_downloaded_size,
     describe_error,
     is_refused_link_error,
-    keep_existing_mode,
+    partial_file_opener,
     partial_file_path,
 )
 from deweypy.download.retries import (
@@ -200,6 +200,7 @@ class DatasetDownloader:
                         original_file_name=original_file_name,
                         file_size_bytes=file_size_bytes,
                         part_path=part_path,
+                        final_path=new_file_path,
                         page_num=page_num,
                         record_num=record_num,
                         progress=progress,
@@ -228,7 +229,6 @@ class DatasetDownloader:
                     if fresh_link is None:
                         raise
                     link = fresh_link
-            keep_existing_mode(part_path, new_file_path)
             part_path.replace(new_file_path)
         except Exception as e:
             # Never print the exception itself: httpx puts the link, secret and all,
@@ -250,6 +250,7 @@ class DatasetDownloader:
         original_file_name: str,
         file_size_bytes: int | None,
         part_path: Path,
+        final_path: Path,
         page_num: int,
         record_num: int,
         progress: Progress,
@@ -307,7 +308,9 @@ class DatasetDownloader:
                         check_download_response(r)
                         # Write the bytes as stored, without decoding any
                         # `Content-Encoding`, so the file matches its listed size.
-                        with open(part_path, "wb") as f:
+                        with open(
+                            part_path, "wb", opener=partial_file_opener(final_path)
+                        ) as f:
                             for raw_bytes in r.iter_raw():
                                 chunk_size = len(raw_bytes)
                                 f.write(raw_bytes)
