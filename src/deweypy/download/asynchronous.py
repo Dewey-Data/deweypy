@@ -53,6 +53,12 @@ from rich.progress import (
 
 from deweypy.context import MainContext, main_context
 from deweypy.download.errors import potentially_augment_error
+from deweypy.download.links import (
+    MAX_LINK_REFRESHES,
+    find_link,
+    is_refused_link_error,
+    partial_file_path,
+)
 from deweypy.download.retries import (
     RetryConfig,
     async_retrying,
@@ -475,13 +481,7 @@ class AsyncDatasetDownloader:
         )
         await log_queue.put(Log(f"Base endpoint: {base_endpoint}"))
 
-        partition_key_after = self.partition_key_after
-        partition_key_before = self.partition_key_before
-        query_params: dict[str, Any] = {}
-        if partition_key_after:
-            query_params["partition_key_after"] = partition_key_after
-        if partition_key_before:
-            query_params["partition_key_before"] = partition_key_before
+        query_params = self._files_query_params()
         await log_queue.put(Log(f"Base query params: {query_params}"))
 
         skip_existing = self.skip_existing
@@ -697,10 +697,7 @@ class AsyncDatasetDownloader:
                         f"{original_file_name}[/yellow]"
                     )
                 )
-                try:
-                    await new_file_path.unlink()
-                except FileNotFoundError:
-                    pass
+                # The old file is replaced only once the new one is complete.
             else:
                 page_fetch_counter[page_num].append(record_num)
                 await log_queue.put(
@@ -725,55 +722,143 @@ class AsyncDatasetDownloader:
                     did_skip=True,
                 )
 
+        part_path = partial_file_path(new_file_path)
+        link_to_use = link
+        try:
+            for refresh_num in range(MAX_LINK_REFRESHES + 1):
+                try:
+                    final_url = await self._resolve_file_url(
+                        client_for_dewey=client_for_dewey,
+                        link=link_to_use,
+                        info=info,
+                        log_queue=log_queue,
+                    )
+                    await self._download_to_part_file(
+                        client_for_file_platform=client_for_file_platform,
+                        final_url=final_url,
+                        part_path=part_path,
+                        info=info,
+                        queue_key=queue_key,
+                        log_queue=log_queue,
+                        overall_queue_key=overall_queue_key,
+                    )
+                    break
+                except httpx.HTTPStatusError as e:
+                    if (
+                        not is_refused_link_error(e)
+                        or refresh_num == MAX_LINK_REFRESHES
+                    ):
+                        raise
+                    await log_queue.put(
+                        Log(
+                            f"[yellow](page_num={page_num}, record_num={record_num}) "
+                            f"The link for {original_file_name} was refused (HTTP "
+                            f"403), probably because it expired. Getting a fresh "
+                            f"one...[/yellow]"
+                        )
+                    )
+                    fresh_link = await self._fetch_fresh_link(
+                        client_for_dewey=client_for_dewey,
+                        page_num=page_num,
+                        file_name=original_file_name,
+                    )
+                    if fresh_link is None:
+                        raise
+                    link_to_use = fresh_link
+            await part_path.replace(new_file_path)
+        finally:
+            await part_path.unlink(missing_ok=True)
+
+        # Success - mark as done.
+        page_fetch_counter[page_num].append(record_num)
+
+        return DownloadSingleFileResult(
+            original_file_name=original_file_name,
+            new_file_name=original_file_name,
+            new_file_path=new_file_path,
+            did_skip=False,
+        )
+
+    async def _resolve_file_url(
+        self,
+        *,
+        client_for_dewey: AsyncClientType,
+        link: str,
+        info: DownloadSingleFileInfo,
+        log_queue: TwoColoredAsyncLogQueueType,
+    ) -> str:
+        """Turn a Dewey download link into the storage URL it redirects to."""
         # Check if this is already a direct download URL (no redirect needed).
-        final_url: str
         if link.startswith("https://downloads.deweydata.io/"):
-            final_url = link
-        else:
-            # Fetch the redirect URL with retry logic.
-            _resolved_url: str | None = None
-            async for attempt in async_retrying(self.retry_config):
-                with attempt:
-                    attempt_num, prev_exception = get_retry_info(attempt.retry_state)
-                    if attempt_num > 1:
-                        await log_queue.put(
-                            Log(
-                                format_retry_message(
-                                    attempt=attempt_num,
-                                    max_attempts=self.retry_config.max_attempts,
-                                    file_name=original_file_name,
-                                    exception=prev_exception,
-                                    page_num=page_num,
-                                    record_num=record_num,
-                                )
+            return link
+
+        # Fetch the redirect URL with retry logic.
+        _resolved_url: str | None = None
+        async for attempt in async_retrying(self.retry_config):
+            with attempt:
+                attempt_num, prev_exception = get_retry_info(attempt.retry_state)
+                if attempt_num > 1:
+                    await log_queue.put(
+                        MessageLog(
+                            format_retry_message(
+                                attempt=attempt_num,
+                                max_attempts=self.retry_config.max_attempts,
+                                file_name=info.original_file_name,
+                                exception=prev_exception,
+                                page_num=info.page_num,
+                                record_num=info.record_num,
                             )
                         )
-                    dewey_response = await client_for_dewey.get(
-                        link,
-                        follow_redirects=False,
-                        timeout=httpx.Timeout(60.0),
                     )
-                    status_code = dewey_response.status_code
-                    if not status_code or status_code < 200 or status_code >= 400:
-                        try:
-                            dewey_response.raise_for_status()
-                        except Exception as e:
-                            potentially_augment_error(e)
-                            raise
-                    if dewey_response.status_code not in (301, 302):
-                        raise RuntimeError(
-                            "Expecting a 301 or 302 redirect from Dewey at the time of writing."
-                        )
-                    _resolved_url = dewey_response.headers.get("Location")
-                    if not _resolved_url or not isinstance(_resolved_url, str):
-                        raise RuntimeError(
-                            f"Expected a string URL for the final URL, got {_resolved_url}."
-                        )
+                dewey_response = await client_for_dewey.get(
+                    link,
+                    follow_redirects=False,
+                    timeout=httpx.Timeout(60.0),
+                )
+                status_code = dewey_response.status_code
+                if not status_code or status_code < 200 or status_code >= 400:
+                    try:
+                        dewey_response.raise_for_status()
+                    except Exception as e:
+                        potentially_augment_error(e)
+                        raise
+                if dewey_response.status_code not in (301, 302):
+                    raise RuntimeError(
+                        "Expecting a 301 or 302 redirect from Dewey at the time of writing."
+                    )
+                _resolved_url = dewey_response.headers.get("Location")
+                if not _resolved_url or not isinstance(_resolved_url, str):
+                    raise RuntimeError(
+                        f"Expected a string URL for the final URL, got {_resolved_url}."
+                    )
 
-            assert _resolved_url is not None, "Expected URL after retry loop"
-            final_url = _resolved_url
+        assert _resolved_url is not None, "Expected URL after retry loop"
+        return _resolved_url
 
-        # Download the file with retry logic.
+    async def _download_to_part_file(
+        self,
+        *,
+        client_for_file_platform: AsyncClientType,
+        final_url: str,
+        part_path: AsyncPath,
+        info: DownloadSingleFileInfo,
+        queue_key: str,
+        log_queue: TwoColoredAsyncLogQueueType,
+        overall_queue_key: str,
+    ) -> None:
+        """Download `final_url` to `part_path`, retrying transient failures.
+
+        Raises `httpx.HTTPStatusError` for an error response, which is never written
+        to `part_path`.
+        """
+        AddProgress = MessageProgressAddTask
+        UpdateProgress = MessageProgressUpdateTask
+        RemoveProgress = MessageProgressRemoveTask
+        Log = MessageLog
+
+        original_file_name = info.original_file_name
+        file_size_bytes = info.file_size_bytes
+
         async for attempt in async_retrying(self.retry_config):
             # Reset progress tracking for each attempt.
             file_amount_advanced_here: int = 0
@@ -791,74 +876,71 @@ class AsyncDatasetDownloader:
                                 max_attempts=self.retry_config.max_attempts,
                                 file_name=original_file_name,
                                 exception=prev_exception,
-                                page_num=page_num,
-                                record_num=record_num,
+                                page_num=info.page_num,
+                                record_num=info.record_num,
                             )
                         )
                     )
-                    # Delete any partial file from the previous attempt.
-                    try:
-                        if await new_file_path.exists():
-                            await new_file_path.unlink()
-                    except FileNotFoundError:
-                        pass
 
                 try:
-                    async with (
-                        client_for_file_platform.stream(
-                            "GET",
-                            final_url,
-                            follow_redirects=True,
-                            timeout=httpx.Timeout(300.0),
-                        ) as r,
-                        aiofiles.open(new_file_path, "wb") as f,
-                    ):
-                        async for raw_bytes in r.aiter_bytes(
-                            chunk_size=self.buffer_chunk_size
-                        ):
-                            bytes_downloaded_so_far = r.num_bytes_downloaded
+                    async with client_for_file_platform.stream(
+                        "GET",
+                        final_url,
+                        follow_redirects=True,
+                        timeout=httpx.Timeout(300.0),
+                    ) as r:
+                        # Check the status before writing anything: an error page
+                        # (an expired link, a 5xx) is not the file.
+                        r.raise_for_status()
+                        async with aiofiles.open(part_path, "wb") as f:
+                            async for raw_bytes in r.aiter_bytes(
+                                chunk_size=self.buffer_chunk_size
+                            ):
+                                bytes_downloaded_so_far = r.num_bytes_downloaded
 
-                            if not has_progress_started:
-                                total_file_size_bytes_to_use_here: int = file_size_bytes
-                                # Get the Content-Length header from the response.
-                                if raw_content_length := r.headers.get(
-                                    "Content-Length"
-                                ):
-                                    try:
-                                        total_file_size_bytes_to_use_here = int(
-                                            raw_content_length
+                                if not has_progress_started:
+                                    total_file_size_bytes_to_use_here: int = (
+                                        file_size_bytes
+                                    )
+                                    # Get the Content-Length header from the response.
+                                    if raw_content_length := r.headers.get(
+                                        "Content-Length"
+                                    ):
+                                        try:
+                                            total_file_size_bytes_to_use_here = int(
+                                                raw_content_length
+                                            )
+                                        except (TypeError, ValueError, OverflowError):
+                                            pass
+                                    await log_queue.put(
+                                        AddProgress(
+                                            key=queue_key,
+                                            message=f"Downloading {original_file_name}",
+                                            total=total_file_size_bytes_to_use_here,
+                                            filename=original_file_name,
                                         )
-                                    except (TypeError, ValueError, OverflowError):
-                                        pass
+                                    )
+                                    has_progress_started = True
+
+                                await f.write(raw_bytes)
+
+                                file_advanced: int = (
+                                    bytes_downloaded_so_far - file_amount_advanced_here
+                                )
                                 await log_queue.put(
-                                    AddProgress(
-                                        key=queue_key,
-                                        message=f"Downloading {original_file_name}",
-                                        total=total_file_size_bytes_to_use_here,
-                                        filename=original_file_name,
+                                    UpdateProgress(key=queue_key, advance=file_advanced)
+                                )
+                                file_amount_advanced_here += file_advanced
+
+                                total_advanced: int = (
+                                    bytes_downloaded_so_far - total_amount_advanced_here
+                                )
+                                await log_queue.put(
+                                    UpdateProgress(
+                                        key=overall_queue_key, advance=total_advanced
                                     )
                                 )
-                                has_progress_started = True
-
-                            await f.write(raw_bytes)
-
-                            file_advanced: int = (
-                                bytes_downloaded_so_far - file_amount_advanced_here
-                            )
-                            await log_queue.put(
-                                UpdateProgress(key=queue_key, advance=file_advanced)
-                            )
-                            file_amount_advanced_here += file_advanced
-
-                            total_advanced: int = (
-                                bytes_downloaded_so_far - total_amount_advanced_here
-                            )
-                            await log_queue.put(
-                                UpdateProgress(
-                                    key=overall_queue_key, advance=total_advanced
-                                )
-                            )
-                            total_amount_advanced_here += total_advanced
+                                total_amount_advanced_here += total_advanced
                 except Exception:
                     # Roll back progress on failure.
                     if has_progress_started:
@@ -875,19 +957,38 @@ class AsyncDatasetDownloader:
                     )
                     # Re-raise to trigger retry.
                     raise
-                else:
-                    # Success - mark as done.
-                    page_fetch_counter[page_num].append(record_num)
                 finally:
                     if has_progress_started:
                         await log_queue.put(RemoveProgress(key=queue_key))
 
-        return DownloadSingleFileResult(
-            original_file_name=original_file_name,
-            new_file_name=original_file_name,
-            new_file_path=new_file_path,
-            did_skip=False,
-        )
+    async def _fetch_fresh_link(
+        self,
+        *,
+        client_for_dewey: AsyncClientType,
+        page_num: int,
+        file_name: str,
+    ) -> str | None:
+        """Get a new link for `file_name` from its page of the file listing."""
+        response: httpx.Response | None = None
+        async for attempt in async_retrying(self.retry_config):
+            with attempt:
+                response = await async_api_request(
+                    "GET",
+                    f"{self.base_url}/files",
+                    params=self._files_query_params() | {"page": page_num},
+                    timeout=httpx.Timeout(30.0),
+                    client=client_for_dewey,
+                )
+        assert response is not None, "Expected response after retry loop"
+        return find_link(cast(GetFilesDict, response.json()), file_name)
+
+    def _files_query_params(self) -> dict[str, Any]:
+        query_params: dict[str, Any] = {}
+        if self.partition_key_after:
+            query_params["partition_key_after"] = self.partition_key_after
+        if self.partition_key_before:
+            query_params["partition_key_before"] = self.partition_key_before
+        return query_params
 
     async def _do_async_work(
         self,
