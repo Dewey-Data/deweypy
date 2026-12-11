@@ -117,7 +117,15 @@ def get_retry_after_seconds(exception: BaseException | None) -> float | None:
 
 
 def _wait_for_retry(config: RetryConfig) -> Callable[[RetryCallState], float]:
-    """Back off exponentially, but never retry before the server's `Retry-After`."""
+    """Back off exponentially, and wait at least the server's `Retry-After`.
+
+    Two caps can make a retry come earlier than the server asked:
+
+    - A `Retry-After` is honoured only up to `max_retry_after_seconds`, so a server
+      asking for 900 seconds gets a 600-second wait with the defaults.
+    - The waits of one call add up to at most `max_total_wait_seconds`, so the last
+      wait is shortened to fit, and the call gives up once that total is reached.
+    """
     backoff = wait_random_exponential(
         multiplier=config.base_delay_seconds,
         exp_base=2,
