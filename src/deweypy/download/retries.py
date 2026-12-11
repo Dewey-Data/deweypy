@@ -15,6 +15,8 @@ from tenacity import (
     wait_random_exponential,
 )
 
+from deweypy.download.links import describe_error
+
 if TYPE_CHECKING:
     from tenacity import RetryCallState
 
@@ -267,17 +269,14 @@ def format_retry_message(
     if page_num is not None and record_num is not None:
         location = f"(page_num={page_num}, record_num={record_num}) "
 
-    # Get a short exception description.
+    # Get a short exception description, without any URL secret in it.
     error_desc = ""
     if exception is not None:
-        exc_name = type(exception).__name__
-        exc_msg = str(exception)
+        description = describe_error(exception)
         # Truncate long exception messages.
-        if len(exc_msg) > 100:
-            exc_msg = exc_msg[:97] + "..."
-        error_desc = f": {exc_name}"
-        if exc_msg:
-            error_desc = f": {exc_name} - {exc_msg}"
+        if len(description) > 120:
+            description = description[:117] + "..."
+        error_desc = f": {description}"
 
     return (
         f"[yellow]{location}Retry {attempt}/{max_attempts} for "

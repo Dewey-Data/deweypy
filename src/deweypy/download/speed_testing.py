@@ -5,6 +5,8 @@ import time
 import httpx
 from rich import print as rprint
 
+from deweypy.download.links import describe_error, redact_urls
+
 
 def run_download_speed_test(
     client: httpx.Client,
@@ -36,6 +38,9 @@ def run_download_speed_test(
         rprint("URL is already a direct download link, skipping redirect unwrap.")
     else:
         rprint("Unwrapping final URL...")
+        # Raised after the `except` block, without the original exception: the
+        # link's secret is in httpx's messages.
+        failure: str | None = None
         try:
             dewey_response = client.get(
                 url,
@@ -46,7 +51,9 @@ def run_download_speed_test(
             if not status_code or status_code < 200 or status_code >= 400:
                 dewey_response.raise_for_status()
         except Exception as e:
-            raise RuntimeError(f"Error downloading {url}: {e}") from e
+            failure = f"Error downloading {redact_urls(url)}: {describe_error(e)}"
+        if failure is not None:
+            raise RuntimeError(failure)
         if dewey_response.status_code not in (301, 302):
             raise RuntimeError(
                 "Expecting a 301 or 302 redirect from Dewey at the time of writing."
@@ -54,7 +61,8 @@ def run_download_speed_test(
         final_url = dewey_response.headers.get("Location")
         if not final_url or not isinstance(final_url, str):
             raise RuntimeError(
-                f"Expected a string URL for the final URL, got {final_url}."
+                "Expected the download link to redirect to a URL, but it had no "
+                "`Location`."
             )
         rprint("Unwrapped final URL.")
 

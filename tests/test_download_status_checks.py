@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import gzip
+import os
+import stat
 import threading
+import traceback
 from collections.abc import AsyncIterator, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -21,12 +24,23 @@ from deweypy.download.asynchronous import (
     AsyncDatasetDownloader,
     DownloadSingleFileInfo,
 )
-from deweypy.download.links import AmbiguousFileNameError, partial_file_path
-from deweypy.download.retries import RetryConfig
+from deweypy.download.links import (
+    FRESH_LINK_REFUSED_WINDOW_SECONDS,
+    AmbiguousFileNameError,
+    DownloadError,
+    FileChangedError,
+    FreshLinkCache,
+    LinkRefreshError,
+    partial_file_path,
+    redact_urls,
+)
+from deweypy.download.retries import RetryConfig, format_retry_message
+from deweypy.download.speed_testing import run_download_speed_test
 from deweypy.download.synchronous import DatasetDownloader, DownloadSummary
 from deweypy.main import download as download_command
 
 FILES_URL = "https://api.deweydata.io/api/v1/external/data/some-dataset/files"
+FULL_METADATA_URL = FILES_URL.removesuffix("/files") + "/metadata"
 LINK = "https://downloads.deweydata.io/v1/files/some-file?secret=first"
 FRESH_LINK = "https://downloads.deweydata.io/v1/files/some-file?secret=fresh"
 FILE_NAME = "file-1.parquet"
@@ -48,10 +62,21 @@ Item: TypeAlias = tuple[str, str, int | None]
 
 
 def download_many_sync(
-    tmp_path: Path, items: list[Item], *, skip_existing: bool = True
+    tmp_path: Path,
+    items: list[Item],
+    *,
+    skip_existing: bool = True,
+    modified_at: str | None = None,
+    errors: list[BaseException] | None = None,
+    downloader: DatasetDownloader | None = None,
 ) -> list[bool]:
-    """Download `items` at the same time, on threads of one downloader."""
-    downloader = DatasetDownloader("some-dataset", skip_existing=skip_existing)
+    """Download `items` at the same time, on threads of one downloader.
+
+    Every item is listed with `modified_at`. The sync client prints failures rather
+    than raising them, so `errors` stays empty.
+    """
+    if downloader is None:
+        downloader = DatasetDownloader("some-dataset", skip_existing=skip_existing)
     downloader.retry_config = FAST_RETRIES
     progress = Progress()
     overall_task = progress.add_task("Overall", total=None, filename="All")
@@ -60,7 +85,7 @@ def download_many_sync(
     def download_one(index: int, item: Item) -> bool:
         link, file_name, size = item
         *_, success = downloader._download_single_file(
-            (link, file_name, size, tmp_path / file_name, 1, index + 1),
+            (link, file_name, size, tmp_path / file_name, 1, index + 1, modified_at),
             progress,
             overall_task,
             progress_lock,
@@ -80,11 +105,25 @@ class RecordingQueue:
 
 
 def download_many_async(
-    tmp_path: Path, items: list[Item], *, skip_existing: bool = True
+    tmp_path: Path,
+    items: list[Item],
+    *,
+    skip_existing: bool = True,
+    modified_at: str | None = None,
+    errors: list[BaseException] | None = None,
+    downloader: AsyncDatasetDownloader | None = None,
+    logs: list[Any] | None = None,
 ) -> list[bool]:
-    """Download `items` at the same time, as tasks of one downloader."""
-    downloader = AsyncDatasetDownloader("some-dataset", skip_existing=skip_existing)
+    """Download `items` at the same time, as tasks of one downloader.
+
+    Every item is listed with `modified_at`; the exception each failed download
+    raised goes in `errors`, and every message sent to the log queue in `logs`.
+    """
+    if downloader is None:
+        downloader = AsyncDatasetDownloader("some-dataset", skip_existing=skip_existing)
     downloader.retry_config = FAST_RETRIES
+
+    log_queue = RecordingQueue()
 
     async def run() -> list[bool]:
         async with (
@@ -105,12 +144,15 @@ def download_many_async(
                             new_file_path=AsyncPath(tmp_path / file_name),
                             page_num=1,
                             record_num=index + 1,
+                            modified_at=modified_at,
                         ),
-                        log_queue=cast(Any, RecordingQueue()),
+                        log_queue=cast(Any, log_queue),
                         overall_queue_key="overall",
                         page_fetch_counter={1: []},
                     )
-                except Exception:
+                except Exception as e:
+                    if errors is not None:
+                        errors.append(e)
                     return False
                 return True
 
@@ -120,7 +162,10 @@ def download_many_async(
                 )
             )
 
-    return asyncio.run(run())
+    results = asyncio.run(run())
+    if logs is not None:
+        logs.extend(log_queue.items)
+    return results
 
 
 def download_sync(
@@ -243,14 +288,16 @@ def test_refused_link_fails_when_the_listing_no_longer_has_the_file(
 def test_refused_link_gives_up_after_a_few_fresh_links(
     download: Download, tmp_path: Path
 ) -> None:
+    # A fresh link refused right after it was fetched isn't old, so the listing
+    # isn't fetched a second time.
     respx.get(LINK).respond(403)
     listing = respx.get(FILES_URL).mock(return_value=files_page(FRESH_LINK))
     fresh = respx.get(FRESH_LINK).respond(403)
 
     assert download(tmp_path) is False
     assert_nothing_saved(tmp_path)
-    assert listing.call_count == 2
-    assert fresh.call_count == 2
+    assert listing.call_count == 1
+    assert fresh.call_count == 1
 
 
 @respx.mock
@@ -393,7 +440,9 @@ def test_each_transfer_gets_its_own_temporary_file(tmp_path: Path) -> None:
     first, second = partial_file_path(final), partial_file_path(final)
     assert first != second
     assert first.parent == second.parent == tmp_path
-    assert first.name.startswith(f".{FILE_NAME}.") and first.name.endswith(".part")
+    assert first.name.startswith(".deweypy-") and first.name.endswith(".part")
+    # Short, and without the file's own name, so it fits wherever that name fits.
+    assert FILE_NAME not in first.name and len(first.name) == 46
 
 
 @respx.mock
@@ -439,7 +488,7 @@ def test_two_transfers_of_one_file_never_mix_bytes(tmp_path: Path, client: str) 
 def test_leftover_temporary_files_of_other_transfers_are_left_alone(
     download: Download, tmp_path: Path
 ) -> None:
-    leftover = tmp_path / f".{FILE_NAME}.0123456789abcdef.part"
+    leftover = tmp_path / ".deweypy-0123456789abcdef0123456789abcdef.part"
     leftover.write_bytes(b"another process")
     respx.get(LINK).respond(200, content=CONTENT)
 
@@ -467,7 +516,12 @@ def test_refused_link_is_not_refreshed_from_an_ambiguous_listing(
 def sync_full_download(tmp_path: Path) -> DownloadSummary:
     downloader = DatasetDownloader("some-dataset")
     downloader.retry_config = FAST_RETRIES
-    return downloader.download()
+    # `download()` returns nothing, as it always did (`sys.exit(download())`
+    # exits 0); the summary is an attribute.
+    result: object = downloader.download()  # type: ignore[func-returns-value]
+    assert result is None
+    assert downloader.last_summary is not None
+    return downloader.last_summary
 
 
 def async_full_download(tmp_path: Path) -> None:
@@ -627,9 +681,10 @@ def test_file_without_a_listed_size_is_downloaded(
     assert download(tmp_path, size=None) is True
     assert_saved(tmp_path)
 
-    # With nothing to compare, an existing file counts as complete.
+    # With nothing to compare, an existing file isn't known to be complete, so it
+    # is fetched again.
     assert download(tmp_path, size=None) is True
-    assert route.call_count == 1
+    assert route.call_count == 2
 
 
 @respx.mock
@@ -711,3 +766,381 @@ def test_download_command_succeeds_when_every_file_downloads(
         skip_existing=True,
         max_retries=1,
     )
+
+
+# --- No URL secret in any output ---------------------------------------------------
+
+SECRETS = ("secret=first", "secret=fresh")
+
+
+def assert_no_secret(*texts: str) -> None:
+    for text in texts:
+        for secret in SECRETS:
+            assert secret not in text
+
+
+def exception_texts(exception: BaseException) -> list[str]:
+    """Everything a traceback or a log of `exception` could show."""
+    texts = ["".join(traceback.format_exception(exception)), repr(exception)]
+    seen: set[int] = set()
+    current: BaseException | None = exception
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        texts.append(str(current))
+        if isinstance(current, BaseExceptionGroup):
+            for inner in current.exceptions:
+                texts.extend(exception_texts(inner))
+        current = current.__cause__ or current.__context__
+    return texts
+
+
+def test_redact_urls_removes_query_strings_and_fragments() -> None:
+    text = (
+        f"Server error '503 Service Unavailable' for url '{LINK}'\n"
+        "and https://bucket.example.com/key.parquet?X-Amz-Signature=abc#frag "
+        "but not https://example.com/plain"
+    )
+
+    redacted = redact_urls(text)
+
+    assert redacted == (
+        "Server error '503 Service Unavailable' for url "
+        "'https://downloads.deweydata.io/v1/files/some-file?<redacted>'\n"
+        "and https://bucket.example.com/key.parquet?<redacted> "
+        "but not https://example.com/plain"
+    )
+
+
+def test_retry_message_has_no_url_secret() -> None:
+    error = httpx.ConnectError(f"Can't connect to {LINK}")
+
+    message = format_retry_message(
+        attempt=2, max_attempts=3, file_name=FILE_NAME, exception=error
+    )
+
+    assert_no_secret(message)
+    assert "ConnectError" in message
+
+
+def test_file_info_repr_has_no_link() -> None:
+    info = DownloadSingleFileInfo(
+        link=LINK,
+        original_file_name=FILE_NAME,
+        file_size_bytes=1,
+        new_file_path=AsyncPath(FILE_NAME),
+        page_num=1,
+        record_num=1,
+    )
+
+    assert_no_secret(repr(info))
+
+
+@respx.mock
+@pytest.mark.parametrize("status_code", [403, 503])
+def test_failed_sync_download_prints_no_url_secret(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], status_code: int
+) -> None:
+    # 503 runs out of retries; 403 gets a fresh link, which is refused too.
+    respx.get(LINK).respond(status_code)
+    respx.get(FILES_URL).mock(return_value=files_page(FRESH_LINK))
+    respx.get(FRESH_LINK).respond(status_code)
+
+    assert download_sync(tmp_path) is False
+
+    output = capsys.readouterr().out
+    assert f"HTTP {status_code}" in output
+    assert_no_secret(output)
+
+
+@respx.mock
+@pytest.mark.parametrize("status_code", [403, 503])
+def test_failed_async_download_raises_and_logs_no_url_secret(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], status_code: int
+) -> None:
+    respx.get(LINK).respond(status_code)
+    respx.get(FILES_URL).mock(return_value=files_page(FRESH_LINK))
+    respx.get(FRESH_LINK).respond(status_code)
+    errors: list[BaseException] = []
+    logs: list[Any] = []
+
+    assert download_many_async(
+        tmp_path, [(LINK, FILE_NAME, len(CONTENT))], errors=errors, logs=logs
+    ) == [False]
+
+    [error] = errors
+    assert isinstance(error, DownloadError)
+    assert error.__cause__ is None and error.__context__ is None
+    assert_no_secret(*exception_texts(error), *map(repr, logs))
+    assert_no_secret(capsys.readouterr().out)
+
+
+@respx.mock
+def test_failed_async_run_shows_no_url_secret(
+    full_download_setup: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    respx.get(FILES_URL).mock(return_value=files_page(LINK))
+    respx.get(LINK).respond(503)
+
+    with pytest.raises(BaseException) as excinfo:
+        async_full_download(full_download_setup)
+
+    assert_no_secret(*exception_texts(excinfo.value), capsys.readouterr().out)
+
+
+@respx.mock
+def test_failed_sync_run_prints_no_url_secret(
+    full_download_setup: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    respx.get(FILES_URL).mock(return_value=files_page(LINK))
+    respx.get(LINK).respond(503)
+
+    summary = sync_full_download(full_download_setup)
+
+    assert summary.failed_downloads == 1
+    assert_no_secret(capsys.readouterr().out)
+
+
+# --- A refresh never accepts another version of the file --------------------------
+
+LISTED_AT = "2026-01-01T00:00:00+00:00"
+
+
+def files_page_modified_at(modified_at: str | None) -> httpx.Response:
+    return files_page_of(
+        [
+            {
+                "link": FRESH_LINK,
+                "file_name": FILE_NAME,
+                "file_size_bytes": len(CONTENT),
+                "modified_at": modified_at,
+            }
+        ]
+    )
+
+
+@respx.mock
+@pytest.mark.parametrize("client", ["sync", "async"])
+def test_refresh_refuses_a_file_that_changed_since_it_was_listed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], client: str
+) -> None:
+    # Same name and size, so only `modified_at` tells the two versions apart.
+    respx.get(LINK).respond(403)
+    respx.get(FILES_URL).mock(
+        return_value=files_page_modified_at("2026-02-01T00:00:00+00:00")
+    )
+    fresh = respx.get(FRESH_LINK).respond(200, content=CONTENT)
+    errors: list[BaseException] = []
+
+    download_many = download_many_sync if client == "sync" else download_many_async
+    results = download_many(
+        tmp_path,
+        [(LINK, FILE_NAME, len(CONTENT))],
+        modified_at=LISTED_AT,
+        errors=errors,
+    )
+
+    assert results == [False]
+    assert_nothing_saved(tmp_path)
+    assert fresh.call_count == 0
+    message = capsys.readouterr().out if client == "sync" else str(errors[0])
+    assert "changed on the server after it was listed" in " ".join(message.split())
+    if client == "async":
+        assert isinstance(errors[0], FileChangedError)
+
+
+@respx.mock
+@pytest.mark.parametrize("client", ["sync", "async"])
+def test_refresh_accepts_the_same_version_of_the_file(
+    tmp_path: Path, client: str
+) -> None:
+    respx.get(LINK).respond(403)
+    respx.get(FILES_URL).mock(return_value=files_page_modified_at(LISTED_AT))
+    respx.get(FRESH_LINK).respond(200, content=CONTENT)
+
+    download_many = download_many_sync if client == "sync" else download_many_async
+    results = download_many(
+        tmp_path, [(LINK, FILE_NAME, len(CONTENT))], modified_at=LISTED_AT
+    )
+
+    assert results == [True]
+    assert_saved(tmp_path)
+
+
+def test_sync_run_passes_on_each_files_listed_modified_at(
+    monkeypatch: pytest.MonkeyPatch, full_download_setup: Path
+) -> None:
+    seen: list[Any] = []
+
+    def record(self: Any, download_info: Any, *args: Any) -> tuple[Any, ...]:
+        seen.append(download_info[-1])
+        return (download_info[1], download_info[1], download_info[3], True)
+
+    monkeypatch.setattr(DatasetDownloader, "_download_single_file", record)
+    with respx.mock:
+        respx.get(FULL_METADATA_URL).respond(
+            json={
+                "partition_column": None,
+                "partition_aggregation": None,
+                "total_files": 1,
+                "total_size": len(CONTENT),
+            }
+        )
+        respx.get(FILES_URL).mock(return_value=files_page_modified_at(LISTED_AT))
+        sync_full_download(full_download_setup)
+
+    assert seen == [LISTED_AT]
+
+
+# --- Permissions of a replaced file ------------------------------------------------
+
+
+@pytest.fixture
+def umask_022() -> Iterator[None]:
+    previous = os.umask(0o022)
+    try:
+        yield
+    finally:
+        os.umask(previous)
+
+
+@respx.mock
+def test_replacing_a_file_keeps_its_permissions(
+    download: Download, tmp_path: Path, umask_022: None
+) -> None:
+    existing = tmp_path / FILE_NAME
+    existing.write_bytes(b"older")
+    existing.chmod(0o600)
+    respx.get(LINK).respond(200, content=CONTENT)
+
+    assert download(tmp_path) is True
+    assert existing.read_bytes() == CONTENT
+    assert stat.S_IMODE(existing.stat().st_mode) == 0o600
+
+
+@respx.mock
+def test_a_new_file_follows_the_umask(
+    download: Download, tmp_path: Path, umask_022: None
+) -> None:
+    respx.get(LINK).respond(200, content=CONTENT)
+
+    assert download(tmp_path) is True
+    assert stat.S_IMODE((tmp_path / FILE_NAME).stat().st_mode) == 0o644
+
+
+# --- Long file names ----------------------------------------------------------------
+
+
+@respx.mock
+def test_a_long_file_name_downloads(
+    download_many: DownloadMany, tmp_path: Path
+) -> None:
+    # 220 bytes is a valid name; the temporary name must fit too.
+    long_name = "x" * 212 + ".parquet"
+    assert len(long_name.encode()) == 220, "Pre-condition"
+    respx.get(LINK).respond(200, content=CONTENT)
+
+    assert download_many(tmp_path, [(LINK, long_name, len(CONTENT))]) == [True]
+    assert (tmp_path / long_name).read_bytes() == CONTENT
+
+
+# --- A page that can't be refreshed fails its other files at once ------------------
+
+
+def six_files() -> list[Item]:
+    return [
+        (f"{LINK}&name=file-{index}.parquet", f"file-{index}.parquet", len(CONTENT))
+        for index in range(6)
+    ]
+
+
+@respx.mock
+def test_a_refused_listing_is_fetched_once_for_a_page(
+    download_many: DownloadMany, tmp_path: Path
+) -> None:
+    # A revoked key: every link and the listing itself are refused.
+    for link, _name, _size in six_files():
+        respx.get(link).respond(403)
+    listing = respx.get(FILES_URL).respond(401)
+
+    results = download_many(tmp_path, six_files())
+
+    assert results == [False] * 6
+    assert listing.call_count == 1
+    assert_nothing_saved(tmp_path)
+
+
+@respx.mock
+def test_fresh_links_refused_straight_away_fetch_the_listing_once(
+    download_many: DownloadMany, tmp_path: Path
+) -> None:
+    items = six_files()
+    for link, _name, _size in items:
+        respx.get(link).respond(403)
+        respx.get(link.replace("secret=first", "secret=fresh")).respond(403)
+    listing = respx.get(FILES_URL).mock(
+        return_value=files_page_of(
+            [
+                {
+                    "link": link.replace("secret=first", "secret=fresh"),
+                    "file_name": name,
+                    "file_size_bytes": size,
+                }
+                for link, name, size in items
+            ]
+        )
+    )
+
+    results = download_many(tmp_path, items)
+
+    assert results == [False] * 6
+    assert listing.call_count == 1
+
+
+def test_a_link_refused_long_after_its_page_was_fetched_fetches_it_again() -> None:
+    # Links that age out between refreshes are still refreshed.
+    now = [0.0]
+    cache = FreshLinkCache(clock=lambda: now[0])
+    pages = iter(
+        [
+            {"download_links": [{"link": FRESH_LINK, "file_name": FILE_NAME}]},
+            {"download_links": [{"link": f"{FRESH_LINK}2", "file_name": FILE_NAME}]},
+        ]
+    )
+    fetches: list[int] = []
+
+    def fetch_page(page_num: int) -> Any:
+        fetches.append(page_num)
+        return next(pages)
+
+    def refresh(refused_link: str) -> str | None:
+        return cache.fresh_link(
+            page_num=1,
+            file_name=FILE_NAME,
+            listed_modified_at=None,
+            refused_link=refused_link,
+            fetch_page=fetch_page,
+        )
+
+    assert refresh(LINK) == FRESH_LINK
+    now[0] = FRESH_LINK_REFUSED_WINDOW_SECONDS + 1
+    assert refresh(FRESH_LINK) == f"{FRESH_LINK}2"
+    assert fetches == [1, 1]
+
+    # Refused again straight after that fetch: the page is given up on.
+    with pytest.raises(LinkRefreshError):
+        refresh(f"{FRESH_LINK}2")
+    with pytest.raises(LinkRefreshError):
+        refresh(LINK)
+    assert fetches == [1, 1]
+
+
+@respx.mock
+def test_speed_test_error_has_no_url_secret() -> None:
+    link = "https://api.deweydata.io/api/v1/external/data/download/abc?secret=first"
+    respx.get(link).respond(503)
+
+    with httpx.Client() as client, pytest.raises(RuntimeError) as excinfo:
+        run_download_speed_test(client, link, num_downloads=1)
+
+    assert "HTTP 503" in str(excinfo.value)
+    assert_no_secret(*exception_texts(excinfo.value))

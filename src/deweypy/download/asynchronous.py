@@ -17,7 +17,7 @@ import aiofiles
 import httpx
 from aiopath import AsyncPath
 from async_property import async_cached_property
-from attrs import define
+from attrs import define, field
 from culsans import (
     AsyncQueue as TwoColoredAsyncQueue,
 )
@@ -61,7 +61,9 @@ from deweypy.download.links import (
     check_download_response,
     check_downloaded_size,
     is_refused_link_error,
+    keep_existing_mode,
     partial_file_path,
+    safe_download_error,
 )
 from deweypy.download.retries import (
     RetryConfig,
@@ -194,12 +196,15 @@ def make_async_client(
 
 @define(kw_only=True, slots=True)
 class DownloadSingleFileInfo:
-    link: str
+    # Kept out of the repr: the link carries its secret.
+    link: str = field(repr=False)
     original_file_name: str
     file_size_bytes: int | None
     new_file_path: AsyncPath
     page_num: int
     record_num: int
+    # As first listed, to tell whether a refreshed listing has the same file.
+    modified_at: str | None = None
 
 
 @define(kw_only=True, slots=True)
@@ -654,6 +659,7 @@ class AsyncDatasetDownloader:
                             new_file_path=new_file_path,
                             page_num=current_page_number,
                             record_num=current_overall_record_number,
+                            modified_at=raw_link_info.get("modified_at"),
                         )
                     )
                 )
@@ -707,18 +713,22 @@ class AsyncDatasetDownloader:
         page_num = info.page_num
         record_num = info.record_num
 
-        queue_key = f"p{page_num}-r{record_num}-{link}"
+        # Page and record numbers are unique; the link would put its secret in
+        # every progress message.
+        queue_key = f"p{page_num}-r{record_num}"
 
         does_new_file_path_already_exist = await new_file_path.exists()
-        if does_new_file_path_already_exist and self.skip_existing:
+        # Without a listed size there's no telling whether an existing file is
+        # complete, so it is fetched again.
+        if (
+            does_new_file_path_already_exist
+            and self.skip_existing
+            and file_size_bytes is not None
+        ):
             existing_file_stats = await new_file_path.stat()
             existing_file_stats = cast(stat_result, existing_file_stats)
             file_size_bytes_from_existing_file = existing_file_stats.st_size
-            # Without a listed size, an existing file is taken as complete.
-            if (
-                file_size_bytes is not None
-                and file_size_bytes_from_existing_file != file_size_bytes
-            ):
+            if file_size_bytes_from_existing_file != file_size_bytes:
                 await log_queue.put(
                     Log(
                         f"[yellow](page_num={page_num}, record_num={record_num}) File size "
@@ -738,11 +748,11 @@ class AsyncDatasetDownloader:
                     )
                 )
                 await log_queue.put(
-                    UpdateProgress(key=queue_key, advance=file_size_bytes or 0)
+                    UpdateProgress(key=queue_key, advance=file_size_bytes)
                 )
                 await log_queue.put(RemoveProgress(key=queue_key))
                 await log_queue.put(
-                    UpdateProgress(key=overall_queue_key, advance=file_size_bytes or 0)
+                    UpdateProgress(key=overall_queue_key, advance=file_size_bytes)
                 )
                 return DownloadSingleFileResult(
                     original_file_name=original_file_name,
@@ -753,6 +763,10 @@ class AsyncDatasetDownloader:
 
         part_path = partial_file_path(new_file_path)
         link_to_use = link
+        # Raised after the `except` block below, so that it has no context: httpx
+        # puts the link, secret and all, in its messages, and a traceback would
+        # show them.
+        failure: Exception | None = None
         try:
             for refresh_num in range(MAX_LINK_REFRESHES + 1):
                 try:
@@ -795,15 +809,21 @@ class AsyncDatasetDownloader:
                     fresh_link = await self._fresh_links.fresh_link(
                         page_num=page_num,
                         file_name=original_file_name,
+                        listed_modified_at=info.modified_at,
                         refused_link=link_to_use,
                         fetch_page=fetch_page,
                     )
                     if fresh_link is None:
                         raise
                     link_to_use = fresh_link
+            keep_existing_mode(part_path, new_file_path)
             await part_path.replace(new_file_path)
+        except Exception as e:
+            failure = safe_download_error(original_file_name, e)
         finally:
             await part_path.unlink(missing_ok=True)
+        if failure is not None:
+            raise failure
 
         # Success - mark as done.
         page_fetch_counter[page_num].append(record_num)
@@ -865,7 +885,8 @@ class AsyncDatasetDownloader:
                 _resolved_url = dewey_response.headers.get("Location")
                 if not _resolved_url or not isinstance(_resolved_url, str):
                     raise RuntimeError(
-                        f"Expected a string URL for the final URL, got {_resolved_url}."
+                        "Expected the download link to redirect to a URL, but it "
+                        "had no `Location`."
                     )
 
         assert _resolved_url is not None, "Expected URL after retry loop"

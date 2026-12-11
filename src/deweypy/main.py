@@ -193,8 +193,9 @@ def download(
         skip_existing=skip_existing,
         max_retries=max_retries,
     )
-    summary = downloader.download()
-    if summary.failed_downloads:
+    downloader.download()
+    summary = downloader.last_summary
+    if summary is not None and summary.failed_downloads:
         raise typer.Exit(code=1)
 
 
