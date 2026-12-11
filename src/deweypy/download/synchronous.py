@@ -3,12 +3,14 @@ from __future__ import annotations
 import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import nullcontext
+from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
 from threading import Lock
 from typing import (
     TYPE_CHECKING,
     Any,
+    TypeAlias,
     cast,
 )
 
@@ -36,6 +38,17 @@ from rich.progress import (
 
 from deweypy.context import MainContext, main_context
 from deweypy.download.errors import potentially_augment_error
+from deweypy.download.links import (
+    IDENTITY_ENCODING_HEADERS,
+    MAX_LINK_REFRESHES,
+    FreshLinkCache,
+    check_download_response,
+    check_downloaded_size,
+    describe_error,
+    is_refused_link_error,
+    partial_file_opener,
+    partial_file_path,
+)
 from deweypy.download.retries import (
     DEFAULT_RETRY_CONFIG,
     RetryConfig,
@@ -56,6 +69,24 @@ if TYPE_CHECKING:
     import ssl  # pragma: no cover
 
     from tenacity import RetryCallState  # pragma: no cover
+
+
+# One file to download: (link, original_file_name, file_size_bytes, new_file_path,
+# page_num, record_num, modified_at as first listed).
+DownloadTask: TypeAlias = tuple[str, str, int | None, Path, int, int, str | None]
+
+
+@dataclass(frozen=True, slots=True)
+class DownloadSummary:
+    """What `DatasetDownloader.download()` did, kept as its `last_summary`."""
+
+    files_listed: int
+    successful_downloads: int
+    failed_file_names: tuple[str, ...]
+
+    @property
+    def failed_downloads(self) -> int:
+        return len(self.failed_file_names)
 
 
 class DatasetDownloader:
@@ -80,6 +111,9 @@ class DatasetDownloader:
             max_retries if max_retries is not None else self.DEFAULT_MAX_RETRIES
         )
         self.retry_config = RetryConfig(max_attempts=_max_retries)
+        self._fresh_links = FreshLinkCache()
+        # What the last `download()` did; `None` until one finishes.
+        self.last_summary: DownloadSummary | None = None
 
     @property
     def context(self) -> MainContext:
@@ -111,7 +145,7 @@ class DatasetDownloader:
 
     def _download_single_file(
         self,
-        download_info: tuple[str, str, int, Path, int, int],
+        download_info: DownloadTask,
         progress: Progress,
         overall_task,
         progress_lock: Lock,
@@ -119,7 +153,8 @@ class DatasetDownloader:
         """Download a single file with progress tracking and retry logic.
 
         Args:
-            download_info: (link, original_file_name, file_size_bytes, new_file_path, page_num, record_num)
+            download_info: (link, original_file_name, file_size_bytes, new_file_path,
+                page_num, record_num, modified_at), `modified_at` as first listed
             progress: Rich Progress instance
             overall_task: Overall progress task ID
             progress_lock: Thread lock for progress updates
@@ -134,96 +169,197 @@ class DatasetDownloader:
             new_file_path,
             page_num,
             record_num,
+            modified_at,
         ) = download_info
         new_file_name = original_file_name
 
-        # Check if file exists and should be skipped.
-        if new_file_path.exists() and self.skip_existing:
-            with progress_lock:
-                progress.update(overall_task, advance=file_size_bytes)
-            return (original_file_name, new_file_name, new_file_path, True)
+        # Skip a file that is already complete. One of another size is something
+        # else (an error page saved by an older version, say), so fetch it again.
+        # Without a listed size there's no telling, so it is fetched again too.
+        if (
+            new_file_path.exists()
+            and self.skip_existing
+            and file_size_bytes is not None
+        ):
+            if new_file_path.stat().st_size == file_size_bytes:
+                with progress_lock:
+                    progress.update(overall_task, advance=file_size_bytes)
+                return (original_file_name, new_file_name, new_file_path, True)
+            rprint(
+                f"[yellow](page_num={page_num}, record_num={record_num}) File size "
+                f"did not match for file (so re-downloading): "
+                f"{original_file_name}[/yellow]"
+            )
 
-        # Download with retry logic.
+        part_path = partial_file_path(new_file_path)
         try:
-            for attempt in sync_retrying(self.retry_config):
-                # Reset progress tracking for each attempt.
-                file_task = None
-                bytes_advanced: int = 0
-
-                with attempt:
-                    attempt_num, prev_exception = get_retry_info(attempt.retry_state)
-                    if attempt_num > 1:
-                        # Log retry message.
-                        rprint(
-                            format_retry_message(
-                                attempt=attempt_num,
-                                max_attempts=self.retry_config.max_attempts,
-                                file_name=original_file_name,
-                                exception=prev_exception,
-                                page_num=page_num,
-                                record_num=record_num,
-                            )
-                        )
-                        # Delete any partial file from the previous attempt.
-                        try:
-                            if new_file_path.exists():
-                                new_file_path.unlink()
-                        except FileNotFoundError:
-                            pass
-
-                    # Create individual file task.
-                    with progress_lock:
-                        file_task = progress.add_task(
-                            f"Downloading {original_file_name}",
-                            total=file_size_bytes,
-                            filename=original_file_name,
-                        )
-
-                    try:
-                        # Download the file.
-                        with make_client() as client:
-                            with (
-                                client.stream(
-                                    "GET",
-                                    link,
-                                    follow_redirects=True,
-                                    timeout=httpx.Timeout(120.0),
-                                ) as r,
-                                open(new_file_path, "wb") as f,
-                            ):
-                                for raw_bytes in r.iter_bytes():
-                                    chunk_size = len(raw_bytes)
-                                    f.write(raw_bytes)
-                                    bytes_advanced += chunk_size
-                                    # Update progress bars (thread-safe).
-                                    with progress_lock:
-                                        progress.update(file_task, advance=chunk_size)
-                                        progress.update(
-                                            overall_task, advance=chunk_size
-                                        )
-
-                        # Remove individual file task when complete.
-                        with progress_lock:
-                            progress.remove_task(file_task)
-
-                        return (original_file_name, new_file_name, new_file_path, True)
-
-                    except Exception:
-                        # Roll back progress on failure.
-                        with progress_lock:
-                            if file_task is not None:
-                                progress.remove_task(file_task)
-                            progress.update(overall_task, advance=-1 * bytes_advanced)
-                        # Re-raise to trigger retry.
+            for refresh_num in range(MAX_LINK_REFRESHES + 1):
+                try:
+                    self._download_with_retries(
+                        link=link,
+                        original_file_name=original_file_name,
+                        file_size_bytes=file_size_bytes,
+                        part_path=part_path,
+                        final_path=new_file_path,
+                        page_num=page_num,
+                        record_num=record_num,
+                        progress=progress,
+                        overall_task=overall_task,
+                        progress_lock=progress_lock,
+                    )
+                    break
+                except httpx.HTTPStatusError as e:
+                    if (
+                        not is_refused_link_error(e)
+                        or refresh_num == MAX_LINK_REFRESHES
+                    ):
                         raise
+                    rprint(
+                        f"[yellow](page_num={page_num}, record_num={record_num}) "
+                        f"The link for {original_file_name} was refused (HTTP 403), "
+                        f"probably because it expired. Getting a fresh one...[/yellow]"
+                    )
+                    fresh_link = self._fresh_links.fresh_link(
+                        page_num=page_num,
+                        file_name=original_file_name,
+                        listed_modified_at=modified_at,
+                        refused_link=link,
+                        fetch_page=self._fetch_files_page,
+                    )
+                    if fresh_link is None:
+                        raise
+                    link = fresh_link
+            part_path.replace(new_file_path)
         except Exception as e:
-            rprint(f"[red]Error downloading {original_file_name}: {e}[/red]")
+            # Never print the exception itself: httpx puts the link, secret and all,
+            # in its message.
+            rprint(
+                f"[red]Error downloading {original_file_name}: "
+                f"{describe_error(e)}[/red]"
+            )
             return (original_file_name, new_file_name, new_file_path, False)
+        finally:
+            part_path.unlink(missing_ok=True)
 
-        # Unreachable: tenacity always returns or raises.
-        return (original_file_name, new_file_name, new_file_path, False)
+        return (original_file_name, new_file_name, new_file_path, True)
 
-    def download(self):
+    def _download_with_retries(
+        self,
+        *,
+        link: str,
+        original_file_name: str,
+        file_size_bytes: int | None,
+        part_path: Path,
+        final_path: Path,
+        page_num: int,
+        record_num: int,
+        progress: Progress,
+        overall_task,
+        progress_lock: Lock,
+    ) -> None:
+        """Download `link` to `part_path`, retrying transient failures.
+
+        Raises `httpx.HTTPStatusError` for an error response, which is never written
+        to `part_path`, and `UnexpectedDownloadResponseError` for a response that
+        isn't the whole file.
+        """
+        for attempt in sync_retrying(self.retry_config):
+            # Reset progress tracking for each attempt.
+            file_task = None
+            bytes_advanced: int = 0
+
+            with attempt:
+                attempt_num, prev_exception = get_retry_info(attempt.retry_state)
+                if attempt_num > 1:
+                    # Log retry message.
+                    rprint(
+                        format_retry_message(
+                            attempt=attempt_num,
+                            max_attempts=self.retry_config.max_attempts,
+                            file_name=original_file_name,
+                            exception=prev_exception,
+                            page_num=page_num,
+                            record_num=record_num,
+                        )
+                    )
+
+                # Create individual file task.
+                with progress_lock:
+                    file_task = progress.add_task(
+                        f"Downloading {original_file_name}",
+                        total=file_size_bytes,
+                        filename=original_file_name,
+                    )
+
+                try:
+                    with (
+                        make_client() as client,
+                        client.stream(
+                            "GET",
+                            link,
+                            headers=IDENTITY_ENCODING_HEADERS,
+                            follow_redirects=True,
+                            timeout=httpx.Timeout(120.0),
+                        ) as r,
+                    ):
+                        # Check the status before writing anything: an error page
+                        # (an expired link, a 5xx) or a partial response is not
+                        # the file.
+                        check_download_response(r)
+                        # Write the bytes as stored, without decoding any
+                        # `Content-Encoding`, so the file matches its listed size.
+                        with open(
+                            part_path, "wb", opener=partial_file_opener(final_path)
+                        ) as f:
+                            for raw_bytes in r.iter_raw():
+                                chunk_size = len(raw_bytes)
+                                f.write(raw_bytes)
+                                bytes_advanced += chunk_size
+                                # Update progress bars (thread-safe).
+                                with progress_lock:
+                                    progress.update(file_task, advance=chunk_size)
+                                    progress.update(overall_task, advance=chunk_size)
+                    check_downloaded_size(
+                        file_name=original_file_name,
+                        expected_size=file_size_bytes,
+                        received_size=bytes_advanced,
+                    )
+
+                    # Remove individual file task when complete.
+                    with progress_lock:
+                        progress.remove_task(file_task)
+                except Exception:
+                    # Roll back progress on failure.
+                    with progress_lock:
+                        if file_task is not None:
+                            progress.remove_task(file_task)
+                        progress.update(overall_task, advance=-1 * bytes_advanced)
+                    # Re-raise to trigger retry.
+                    raise
+
+    def _fetch_files_page(self, page_num: int) -> GetFilesDict:
+        """Fetch one page of the file listing again, for fresh links."""
+        return _fetch_files_page(
+            f"{self.base_url}/files",
+            params=self._files_query_params() | {"page": page_num},
+            retry_config=self.retry_config,
+        )
+
+    def _files_query_params(self) -> dict[str, Any]:
+        query_params: dict[str, Any] = {}
+        if self.partition_key_after:
+            query_params["partition_key_after"] = self.partition_key_after
+        if self.partition_key_before:
+            query_params["partition_key_before"] = self.partition_key_before
+        return query_params
+
+    def download(self) -> None:
+        """Download every listed file.
+
+        A file that fails is reported and counted, and the other files still
+        download. It does not raise for failed files; check `last_summary`
+        afterwards (the command line exits with an error when any failed).
+        """
         metadata = self.metadata
         rprint(f"Metadata: {metadata}")
 
@@ -250,13 +386,7 @@ class DatasetDownloader:
         # `{(page_number, overall_record_number): (original_file_name, new_file_name, full_new_file_path)}`
         downloaded_file_paths: dict[tuple[int, int], tuple[str, str, Path]] = {}
 
-        partition_key_after = self.partition_key_after
-        partition_key_before = self.partition_key_before
-        query_params: dict[str, Any] = {}
-        if partition_key_after:
-            query_params["partition_key_after"] = partition_key_after
-        if partition_key_before:
-            query_params["partition_key_before"] = partition_key_before
+        query_params = self._files_query_params()
         rprint(f"Base query params: {query_params}")
 
         skip_existing = self.skip_existing
@@ -289,7 +419,11 @@ class DatasetDownloader:
         progress_lock = Lock()
 
         # Collect all download tasks first
-        download_tasks: list[tuple[str, str, int, Path, int, int]] = []
+        download_tasks: list[DownloadTask] = []
+        # Files that can't be downloaded because an earlier listed file is already
+        # going to the same path.
+        refused_file_names: list[str] = []
+        claimed_paths: dict[Path, str] = {}
 
         current_page_number: int = 1
         current_overall_record_number: int = 1
@@ -309,9 +443,25 @@ class DatasetDownloader:
             for download_link_info in response_data["download_links"]:
                 link: str = download_link_info["link"]
                 original_file_name: str = download_link_info["file_name"]
-                file_size_bytes: int = download_link_info["file_size_bytes"]
+                file_size_bytes: int | None = download_link_info.get("file_size_bytes")
                 new_file_name = original_file_name
                 new_file_path = download_directory / new_file_name
+
+                # Two listed files can't be written to one path: the first one
+                # listed is downloaded and any later one fails.
+                if (claimed_by := claimed_paths.get(new_file_path)) is not None:
+                    rprint(
+                        f"[red]Not downloading {original_file_name} (page "
+                        f"{current_page_number}): {claimed_by} is already being "
+                        f"saved to {new_file_path}. The listing has more than one "
+                        f"file with that name.[/red]"
+                    )
+                    refused_file_names.append(original_file_name)
+                    current_overall_record_number += 1
+                    continue
+                claimed_paths[new_file_path] = (
+                    f"{original_file_name} (page {current_page_number})"
+                )
 
                 # Add to download tasks
                 download_tasks.append(
@@ -322,6 +472,7 @@ class DatasetDownloader:
                         new_file_path,
                         current_page_number,
                         current_overall_record_number,
+                        download_link_info.get("modified_at"),
                     )
                 )
                 current_overall_record_number += 1
@@ -340,9 +491,9 @@ class DatasetDownloader:
             )
 
             # Track results
-            files_processed = 0
+            files_processed = len(refused_file_names)
             successful_downloads = 0
-            failed_downloads = 0
+            failed_file_names: list[str] = list(refused_file_names)
 
             # Use ThreadPoolExecutor for concurrent downloads
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
@@ -368,6 +519,7 @@ class DatasetDownloader:
                         new_file_path,
                         page_num,
                         record_num,
+                        _modified_at,
                     ) = task
 
                     try:
@@ -386,12 +538,13 @@ class DatasetDownloader:
                             )
                             # For successful downloads, bytes are already tracked in _download_single_file
                         else:
-                            failed_downloads += 1
+                            failed_file_names.append(original_file_name)
 
                     except Exception as e:
-                        failed_downloads += 1
+                        failed_file_names.append(original_file_name)
                         rprint(
-                            f"[red]Unexpected error with {original_file_name}: {e}[/red]"
+                            f"[red]Unexpected error with {original_file_name}: "
+                            f"{describe_error(e)}[/red]"
                         )
 
             # Calculate final stats
@@ -399,14 +552,30 @@ class DatasetDownloader:
             # We can get it from the progress task if needed
             bytes_remaining = total_size - progress.tasks[overall_task].completed
 
-            rprint("\n[bold green]Download Complete![/bold green]")
+            if failed_file_names:
+                rprint("\n[bold red]Download finished with failures.[/bold red]")
+            else:
+                rprint("\n[bold green]Download Complete![/bold green]")
             rprint(f"Files processed: {files_processed}/{total_files}")
             rprint(f"Successful downloads: {successful_downloads}")
-            rprint(f"Failed downloads: {failed_downloads}")
+            rprint(f"Failed downloads: {len(failed_file_names)}")
             rprint(f"Bytes downloaded: {int(progress.tasks[overall_task].completed):,}")
             rprint(f"Bytes remaining: {int(bytes_remaining):,}")
 
-        rprint("Data is downloaded!")
+        summary = DownloadSummary(
+            files_listed=len(download_tasks) + len(refused_file_names),
+            successful_downloads=successful_downloads,
+            failed_file_names=tuple(failed_file_names),
+        )
+        if summary.failed_file_names:
+            rprint(
+                f"[bold red]{summary.failed_downloads} of {summary.files_listed} "
+                f"files failed to download. Run the download again to retry them; "
+                f"files already saved are skipped.[/bold red]"
+            )
+        else:
+            rprint("Data is downloaded!")
+        self.last_summary = summary
 
 
 def api_request(
