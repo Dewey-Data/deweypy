@@ -66,6 +66,7 @@ from deweypy.download.links import (
 from deweypy.download.retries import (
     RetryConfig,
     async_retrying,
+    describe_wait_limit,
     format_retry_message,
     get_retry_info,
 )
@@ -574,11 +575,14 @@ class AsyncDatasetDownloader:
                 with attempt:
                     attempt_num, prev_exception = get_retry_info(attempt.retry_state)
                     if attempt_num > 1:
+                        limit = describe_wait_limit(self.retry_config)
+                        limit = f" ({limit})" if limit else ""
                         await log_queue.put(
                             Log(
                                 f"[yellow]Retry {attempt_num}/{self.retry_config.max_attempts} "
                                 f"fetching page {current_page_number}: "
-                                f"{type(prev_exception).__name__ if prev_exception else 'Unknown'}[/yellow]"
+                                f"{type(prev_exception).__name__ if prev_exception else 'Unknown'}"
+                                f"{limit}[/yellow]"
                             )
                         )
                     data_response = await async_api_request(
