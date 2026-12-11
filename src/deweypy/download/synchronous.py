@@ -39,6 +39,7 @@ from deweypy.download.errors import potentially_augment_error
 from deweypy.download.retries import (
     DEFAULT_RETRY_CONFIG,
     RetryConfig,
+    describe_wait_limit,
     format_retry_message,
     get_retry_info,
     sync_retrying,
@@ -526,10 +527,12 @@ def _fetch_files_page(
         reason = type(exception).__name__
         if isinstance(exception, httpx.HTTPStatusError):
             reason = f"HTTP {exception.response.status_code}"
+        limit = describe_wait_limit(retry_config)
+        limit = f", {limit}" if limit else ""
         rprint(
             f"[yellow]Fetching page {params['page']} failed ({reason}). Retry "
             f"{attempt + 1}/{retry_config.max_attempts} in "
-            f"{retry_state.upcoming_sleep:.0f}s...[/yellow]"
+            f"{retry_state.upcoming_sleep:.0f}s{limit}...[/yellow]"
         )
 
     retrying = sync_retrying(retry_config).copy(before_sleep=print_retry)

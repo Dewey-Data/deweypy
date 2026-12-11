@@ -134,6 +134,8 @@ def test_downloader_listing_uses_its_max_retries(
         ({"Retry-After": "Wed, 21 Oct 2015 07:28:00 GMT"}, 0.0),
         ({"Retry-After": "soon"}, None),
         ({"Retry-After": "-5"}, None),
+        # Python 3.12 raises `OverflowError` for this date; 3.13 a `ValueError`.
+        ({"Retry-After": "Wed, 21 Oct 99999999999999999999 07:28:00 GMT"}, None),
         ({}, None),
     ],
 )
@@ -142,6 +144,17 @@ def test_get_retry_after_seconds(
 ) -> None:
     assert get_retry_after_seconds(status_error(headers)) == expected
     assert get_retry_after_seconds(httpx.ReadTimeout("slow")) is None
+
+
+def test_get_retry_after_seconds_ignores_dates_that_overflow(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def overflow(value: str) -> None:
+        raise OverflowError("Python int too large to convert to C long")
+
+    monkeypatch.setattr("deweypy.download.retries.parsedate_to_datetime", overflow)
+    error = status_error({"Retry-After": "Wed, 21 Oct 2015 07:28:00 GMT"})
+    assert get_retry_after_seconds(error) is None
 
 
 def test_get_retry_after_seconds_reads_a_future_http_date(time_machine: Any) -> None:
@@ -176,3 +189,76 @@ def test_async_retries_also_wait_for_retry_after() -> None:
         asyncio.run(run(fail))
 
     assert waits == [37.0]
+
+
+def test_old_positional_retry_config_still_retries_server_errors(
+    sleeps: list[float],
+) -> None:
+    calls: list[int] = []
+
+    def fail() -> None:
+        calls.append(1)
+        raise status_error({"Retry-After": "5"}, 503)
+
+    config = RetryConfig(3, 1, 120, (TimeoutError,))
+    with pytest.raises(httpx.HTTPStatusError):
+        sync_retrying(config)(fail)
+
+    assert config.retryable_exceptions == (TimeoutError,)
+    assert len(calls) == 3
+    assert len(sleeps) == 2
+
+
+def test_total_wait_per_call_is_capped(sleeps: list[float]) -> None:
+    calls: list[int] = []
+
+    def fail() -> None:
+        calls.append(1)
+        raise status_error({"Retry-After": "600"})
+
+    with pytest.raises(httpx.HTTPStatusError):
+        sync_retrying(RetryConfig(max_attempts=10))(fail)
+
+    # Three full 10-minute waits use up the 30 minutes; no fourth retry.
+    assert sleeps == [600.0, 600.0, 600.0]
+    assert len(calls) == 4
+
+
+def test_last_wait_is_shortened_to_fit_the_total(sleeps: list[float]) -> None:
+    def fail() -> None:
+        raise status_error({"Retry-After": "400"})
+
+    config = RetryConfig(max_attempts=10, max_total_wait_seconds=1000.0)
+    with pytest.raises(httpx.HTTPStatusError):
+        sync_retrying(config)(fail)
+
+    assert sleeps == [400.0, 400.0, 200.0]
+
+
+def test_total_wait_can_be_unlimited(sleeps: list[float]) -> None:
+    def fail() -> None:
+        raise status_error({"Retry-After": "600"})
+
+    config = RetryConfig(max_attempts=5, max_total_wait_seconds=None)
+    with pytest.raises(httpx.HTTPStatusError):
+        sync_retrying(config)(fail)
+
+    assert sleeps == [600.0] * 4
+
+
+@respx.mock
+def test_listing_retry_message_says_when_it_gives_up(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    respx.get(FILES_URL).mock(
+        side_effect=[
+            httpx.Response(503, headers={"Retry-After": "37"}),
+            files_page(1, 1),
+        ]
+    )
+
+    get_dataset_files("some-dataset")
+
+    output = " ".join(capsys.readouterr().out.split())
+    assert "Fetching page 1 failed (HTTP 503). Retry 2/10 in 37s" in output
+    assert "giving up after 30 minutes of waiting" in output
