@@ -34,6 +34,7 @@ from deweypy.download.links import (
     FileChangedError,
     FreshLinkCache,
     LinkRefreshError,
+    partial_file_opener,
     partial_file_path,
     redact_urls,
 )
@@ -1293,3 +1294,19 @@ def test_cli_traceback_shows_no_url_secret(tmp_path: Path) -> None:
     assert result.returncode != 0
     assert "Traceback" in result.stdout + result.stderr, "Pre-condition"
     assert_no_secret(result.stdout, result.stderr)
+
+
+def test_an_existing_file_can_be_replaced_without_fchmod(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Windows has no `os.fchmod` before Python 3.13.
+    existing = tmp_path / "data.csv"
+    existing.write_bytes(b"old")
+    part = tmp_path / "data.part"
+    monkeypatch.delattr(os, "fchmod")
+
+    with open(part, "wb", opener=partial_file_opener(existing)) as f:
+        f.write(b"new")
+    part.replace(existing)
+
+    assert existing.read_bytes() == b"new"

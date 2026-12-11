@@ -129,6 +129,10 @@ def partial_file_opener(
             return os.open(file, flags, 0o666)
         # Owner-only until the exact mode is set, so the umask can't widen it.
         fd = os.open(file, flags, 0o600)
+        # Windows has no `os.fchmod` before Python 3.13, and no permission bits that
+        # matter here.
+        if not hasattr(os, "fchmod"):
+            return fd
         try:
             os.fchmod(fd, existing_mode)
         except BaseException:
