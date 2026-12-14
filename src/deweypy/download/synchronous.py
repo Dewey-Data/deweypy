@@ -48,6 +48,7 @@ from deweypy.download.links import (
     is_refused_link_error,
     partial_file_opener,
     partial_file_path,
+    place_without_replacing,
 )
 from deweypy.download.retries import (
     DEFAULT_RETRY_CONFIG,
@@ -83,6 +84,9 @@ class DownloadSummary:
     files_listed: int
     successful_downloads: int
     failed_file_names: tuple[str, ...]
+    # Files left unsaved because a different file of the same name was already in
+    # the folder. They are also in `failed_file_names`.
+    conflicting_file_names: tuple[str, ...] = ()
 
     @property
     def failed_downloads(self) -> int:
@@ -100,11 +104,24 @@ class DatasetDownloader:
         partition_key_before: str | None = None,
         skip_existing: bool = True,
         max_retries: int | None = None,
+        replace_mismatched: bool = False,
     ):
+        """
+        Args:
+            skip_existing: Skip a file already saved at the listed size. With
+                `False`, every listed file is downloaded again and replaces any
+                file of the same name.
+            replace_mismatched: With `skip_existing`, replace an existing file whose
+                size doesn't match the listing, or that has no listed size to check.
+                By default such a file is left as it was and reported as a conflict:
+                every dataset downloads into the same folder, so it may be another
+                dataset's file.
+        """
         self.identifier = identifier
         self.partition_key_after = partition_key_after
         self.partition_key_before = partition_key_before
         self.skip_existing = skip_existing
+        self.replace_mismatched = replace_mismatched
 
         # Configure retry behavior.
         _max_retries = (
@@ -112,6 +129,11 @@ class DatasetDownloader:
         )
         self.retry_config = RetryConfig(max_attempts=_max_retries)
         self._fresh_links = FreshLinkCache()
+        # Paths this downloader saved in the current run, which it may replace, and
+        # files it refused to save over a different existing file.
+        self._run_lock = Lock()
+        self._saved_this_run: set[Path] = set()
+        self._conflicting_file_names: list[str] = []
         # What the last `download()` did; `None` until one finishes.
         self.last_summary: DownloadSummary | None = None
 
@@ -173,18 +195,35 @@ class DatasetDownloader:
         ) = download_info
         new_file_name = original_file_name
 
-        # Skip a file that is already complete. One of another size is something
-        # else (an error page saved by an older version, say), so fetch it again.
-        # Without a listed size there's no telling, so it is fetched again too.
-        if (
-            new_file_path.exists()
-            and self.skip_existing
-            and file_size_bytes is not None
-        ):
-            if new_file_path.stat().st_size == file_size_bytes:
+        # Skip a file that is already complete. One of another size, or one with no
+        # listed size to check, may be something else: an error page saved by an
+        # older version, an older version of this file, or another dataset's file,
+        # since every dataset downloads into the same folder. It is replaced only
+        # if this run saved it or `replace_mismatched` asks for it; otherwise it is
+        # left as it was and reported. Without permission to replace, the finished
+        # file is also placed so that one saved by another process while this one
+        # downloaded is kept (see `place_without_replacing`).
+        may_replace = not self.skip_existing or self.replace_mismatched
+        if new_file_path.exists() and self.skip_existing:
+            existing_size = new_file_path.stat().st_size
+            if file_size_bytes is not None and existing_size == file_size_bytes:
                 with progress_lock:
                     progress.update(overall_task, advance=file_size_bytes)
                 return (original_file_name, new_file_name, new_file_path, True)
+            with self._run_lock:
+                saved_this_run = new_file_path in self._saved_this_run
+            if not (saved_this_run or self.replace_mismatched):
+                self._keep_existing_file(
+                    original_file_name=original_file_name,
+                    new_file_path=new_file_path,
+                    file_size_bytes=file_size_bytes,
+                    existing_size=existing_size,
+                    page_num=page_num,
+                    record_num=record_num,
+                    saved_meanwhile=False,
+                )
+                return (original_file_name, new_file_name, new_file_path, False)
+            may_replace = True
             rprint(
                 f"[yellow](page_num={page_num}, record_num={record_num}) File size "
                 f"did not match for file (so re-downloading): "
@@ -229,7 +268,25 @@ class DatasetDownloader:
                     if fresh_link is None:
                         raise
                     link = fresh_link
-            part_path.replace(new_file_path)
+            if may_replace:
+                part_path.replace(new_file_path)
+            elif not place_without_replacing(part_path, new_file_path):
+                # Another process saved this file while this one downloaded it.
+                existing_size = new_file_path.stat().st_size
+                if file_size_bytes is not None and existing_size == file_size_bytes:
+                    return (original_file_name, new_file_name, new_file_path, True)
+                self._keep_existing_file(
+                    original_file_name=original_file_name,
+                    new_file_path=new_file_path,
+                    file_size_bytes=file_size_bytes,
+                    existing_size=existing_size,
+                    page_num=page_num,
+                    record_num=record_num,
+                    saved_meanwhile=True,
+                )
+                return (original_file_name, new_file_name, new_file_path, False)
+            with self._run_lock:
+                self._saved_this_run.add(new_file_path)
         except Exception as e:
             # Never print the exception itself: httpx puts the link, secret and all,
             # in its message.
@@ -242,6 +299,37 @@ class DatasetDownloader:
             part_path.unlink(missing_ok=True)
 
         return (original_file_name, new_file_name, new_file_path, True)
+
+    def _keep_existing_file(
+        self,
+        *,
+        original_file_name: str,
+        new_file_path: Path,
+        file_size_bytes: int | None,
+        existing_size: int,
+        page_num: int,
+        record_num: int,
+        saved_meanwhile: bool,
+    ) -> None:
+        """Report that `new_file_path` was kept rather than replaced, as a conflict."""
+        listed = (
+            f"{file_size_bytes:,} bytes"
+            if file_size_bytes is not None
+            else "no size, so it can't be checked"
+        )
+        when = (
+            "was saved by another download while this one ran"
+            if saved_meanwhile
+            else "already exists"
+        )
+        rprint(
+            f"[red](page_num={page_num}, record_num={record_num}) Not saving "
+            f"{original_file_name}: {new_file_path} {when} ({existing_size:,} "
+            f"bytes; the listing says {listed}) and may be another dataset's "
+            f"file. It was left as it was.[/red]"
+        )
+        with self._run_lock:
+            self._conflicting_file_names.append(original_file_name)
 
     def _download_with_retries(
         self,
@@ -364,6 +452,9 @@ class DatasetDownloader:
         # Start each run with no refreshed pages, so a listing denied in an earlier
         # run (a key since restored, say) is fetched again.
         self._fresh_links = FreshLinkCache()
+        with self._run_lock:
+            self._saved_this_run = set()
+            self._conflicting_file_names = []
         self.last_summary = None
         metadata = self.metadata
         rprint(f"Metadata: {metadata}")
@@ -396,6 +487,8 @@ class DatasetDownloader:
 
         skip_existing = self.skip_existing
         rprint(f"Skip existing: {skip_existing}")
+        if skip_existing:
+            rprint(f"Replace mismatched: {self.replace_mismatched}")
 
         # Get total files and size from metadata for progress tracking
         total_files = metadata["total_files"]
@@ -567,18 +660,34 @@ class DatasetDownloader:
             rprint(f"Bytes downloaded: {int(progress.tasks[overall_task].completed):,}")
             rprint(f"Bytes remaining: {int(bytes_remaining):,}")
 
+        with self._run_lock:
+            conflicting_file_names = tuple(self._conflicting_file_names)
         summary = DownloadSummary(
             files_listed=len(download_tasks) + len(refused_file_names),
             successful_downloads=successful_downloads,
             failed_file_names=tuple(failed_file_names),
+            conflicting_file_names=conflicting_file_names,
         )
-        if summary.failed_file_names:
+        if conflicting_file_names:
             rprint(
-                f"[bold red]{summary.failed_downloads} of {summary.files_listed} "
-                f"files failed to download. Run the download again to retry them; "
-                f"files already saved are skipped.[/bold red]"
+                f"[bold red]{len(conflicting_file_names)} of {summary.files_listed} "
+                f"files were not saved because {download_directory} already has a "
+                f"different file of the same name, which may belong to another "
+                f"dataset (every dataset downloads into that folder). Those files "
+                f"were left as they were. To keep both, download this dataset into "
+                f"a new, empty folder: dewey --download-directory <new folder> "
+                f"download {self.identifier}. To replace them with this dataset's "
+                f"files instead, run the same command again with "
+                f"--replace-mismatched.[/bold red]"
             )
-        else:
+        other_failures = summary.failed_downloads - len(conflicting_file_names)
+        if other_failures:
+            rprint(
+                f"[bold red]{other_failures} of {summary.files_listed} files failed "
+                f"to download. Run the download again to retry them; files already "
+                f"saved are skipped.[/bold red]"
+            )
+        if not summary.failed_file_names:
             rprint("Data is downloaded!")
         self.last_summary = summary
 

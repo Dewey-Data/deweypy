@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import os
 import re
 import stat
@@ -9,7 +10,7 @@ import threading
 import time
 import uuid
 from collections.abc import Awaitable, Callable
-from pathlib import PurePath
+from pathlib import Path, PurePath
 from typing import Final
 
 import httpx
@@ -27,22 +28,33 @@ FRESH_LINK_REFUSED_WINDOW_SECONDS: float = 600.0
 # saved file matches the size in the file listing.
 IDENTITY_ENCODING_HEADERS: dict[str, str] = {"Accept-Encoding": "identity"}
 
-# Everything in a URL after its scheme and host: the path, query string and
-# fragment, which carry a download link's ID or secret or a storage URL's signature.
-_URL_SECRET_PATTERN: Final = re.compile(
-    r"(?P<base>\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s'\"<>/?#]+)[/?#][^\s'\"<>]*"
-)
+# A URL: a scheme and everything after it up to the next whitespace, or to the end
+# of the text. Free-form text from a server (a 403's `detail`, say) can quote a URL
+# with apostrophes, quotes, user info or brackets in it, and no pattern can tell
+# where such a URL ends, so the whole token is replaced rather than parsed. A quote
+# or full stop after the URL goes with it.
+_URL_PATTERN: Final = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://\S*")
+
+# Any other token with a `key=value` in it: the query string of a URL cut short by a
+# space in its path, or one written without a scheme.
+_KEY_VALUE_PATTERN: Final = re.compile(r"\S*=\S*")
+
+REDACTED_URL: Final = "<redacted-url>"
+REDACTED: Final = "<redacted>"
 
 
 def redact_urls(text: str) -> str:
-    """`text` with every URL in it cut down to its scheme and host.
+    """`text` with every URL in it, and every `key=value`, replaced whole.
 
     Download links carry a secret in the query string or an ID in the path
-    (`/api/v1/downloads/<id>/link`), and the storage URLs they redirect to carry a
-    signature, so no part after the host may be printed or put in an exception's
-    message.
+    (`/api/v1/downloads/<id>/link`), the storage URLs they redirect to carry a
+    signature, and user info can hold a password, so no part of a URL may be
+    printed or put in an exception's message. Each URL becomes `<redacted-url>` and
+    each other whitespace-separated token with an `=` in it becomes `<redacted>`.
+    This redacts more than it must, on purpose.
     """
-    return _URL_SECRET_PATTERN.sub(r"\g<base>/<redacted>", text)
+    text = _URL_PATTERN.sub(REDACTED_URL, text)
+    return _KEY_VALUE_PATTERN.sub(REDACTED, text)
 
 
 def describe_error(exception: BaseException) -> str:
@@ -156,6 +168,74 @@ def partial_file_opener(
         return fd
 
     return opener
+
+
+# What `os.link` raises where the file system or platform can't make hard links:
+# FAT and exFAT drives, some network shares, and Windows's FAT drives
+# (`ERROR_INVALID_FUNCTION`, which Python reports as `EINVAL`).
+_NO_HARD_LINK_ERRNOS: Final = frozenset(
+    code
+    for code in (
+        errno.EPERM,
+        errno.EXDEV,
+        errno.EINVAL,
+        errno.ENOSYS,
+        getattr(errno, "ENOTSUP", None),
+        getattr(errno, "EOPNOTSUPP", None),
+    )
+    if code is not None
+)
+
+
+def place_without_replacing(part_path: Path, final_path: Path) -> bool:
+    """Move the finished `part_path` to `final_path` unless a file is already there.
+
+    Returns `False`, leaving `final_path` and `part_path` as they are, when
+    `final_path` exists, including when another process saved it while this one
+    was downloading. The check and the move are one step, so the file that got
+    there first is never replaced.
+
+    The move is a hard link to `final_path`, which fails if anything is there, and
+    then the removal of `part_path`. Where hard links aren't supported, an empty
+    file is first created at `final_path` with `O_EXCL`, which also fails if
+    anything is there, and `part_path` is then renamed over it. Another deweypy
+    download in that brief window sees the empty file and keeps it, but a program
+    (or a deweypy run told to replace files) that writes to `final_path` in that
+    window without `O_EXCL` can still lose its file, and a crash in the window
+    leaves the empty file, which the next run reports as a conflict.
+    """
+    link = getattr(os, "link", None)
+    if link is not None:
+        try:
+            link(part_path, final_path)
+        except FileExistsError:
+            return False
+        except OSError as e:
+            if e.errno not in _NO_HARD_LINK_ERRNOS:
+                raise
+        else:
+            # The caller removes `part_path` again if this fails.
+            with contextlib.suppress(OSError):
+                os.unlink(part_path)
+            return True
+
+    try:
+        fd = os.open(final_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        return False
+    try:
+        placeholder = os.fstat(fd)
+    finally:
+        os.close(fd)
+    try:
+        os.replace(part_path, final_path)
+    except BaseException:
+        # Remove the empty file, unless something else has replaced it already.
+        with contextlib.suppress(OSError):
+            if os.path.samestat(os.stat(final_path), placeholder):
+                os.unlink(final_path)
+        raise
+    return True
 
 
 def is_refused_link_error(exception: BaseException) -> bool:
