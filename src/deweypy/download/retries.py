@@ -170,6 +170,11 @@ def describe_wait_limit(config: RetryConfig) -> str:
     return f"giving up after {config.max_total_wait_seconds / 60:g} minutes of waiting"
 
 
+# Attribute on tenacity's `RetryCallState` that holds the last failed attempt's
+# exception, for retry messages printed at the top of the next attempt.
+_PREVIOUS_EXCEPTION_ATTR = "_deweypy_previous_exception"
+
+
 def get_retry_info(retry_state: RetryCallState) -> tuple[int, BaseException | None]:
     """Extract attempt number and exception from retry state.
 
@@ -183,7 +188,21 @@ def get_retry_info(retry_state: RetryCallState) -> tuple[int, BaseException | No
     exception = None
     if retry_state.outcome is not None and retry_state.outcome.failed:
         exception = retry_state.outcome.exception()
+    elif retry_state.outcome is None:
+        # At the top of a retry, tenacity has already cleared the failed attempt's
+        # outcome, so use the exception `_remember_failure` kept from it.
+        exception = getattr(retry_state, _PREVIOUS_EXCEPTION_ATTR, None)
     return (attempt, exception)
+
+
+def _remember_failure(retry_state: RetryCallState) -> None:
+    """Keep the failed attempt's exception for the next attempt's retry message.
+
+    Tenacity clears `outcome` before the next attempt starts, so without this a
+    message printed at the top of that attempt can't say why the last one failed.
+    """
+    _, exception = get_retry_info(retry_state)
+    setattr(retry_state, _PREVIOUS_EXCEPTION_ATTR, exception)
 
 
 def sync_retrying(config: RetryConfig | None = None) -> Retrying:
@@ -210,6 +229,7 @@ def sync_retrying(config: RetryConfig | None = None) -> Retrying:
         stop=_stop_retrying(config),
         wait=_wait_for_retry(config),
         retry=retry_if_exception(lambda exc: _is_retryable_exception(exc, config)),
+        before_sleep=_remember_failure,
         reraise=True,
     )
 
@@ -238,6 +258,7 @@ def async_retrying(config: RetryConfig | None = None) -> AsyncRetrying:
         stop=_stop_retrying(config),
         wait=_wait_for_retry(config),
         retry=retry_if_exception(lambda exc: _is_retryable_exception(exc, config)),
+        before_sleep=_remember_failure,
         reraise=True,
     )
 
@@ -250,6 +271,7 @@ def format_retry_message(
     exception: BaseException | None,
     page_num: int | None = None,
     record_num: int | None = None,
+    waited_seconds: float | None = None,
 ) -> str:
     """Format a user-friendly retry message for display.
 
@@ -260,6 +282,7 @@ def format_retry_message(
         exception: The exception that caused the retry, if any.
         page_num: Optional page number for context.
         record_num: Optional record number for context.
+        waited_seconds: How long this retry waited after the failure, if known.
 
     Returns:
         A formatted string suitable for rich console output.
@@ -278,7 +301,11 @@ def format_retry_message(
             description = description[:117] + "..."
         error_desc = f": {description}"
 
+    waited = ""
+    if waited_seconds is not None:
+        waited = f" (after waiting {waited_seconds:.0f}s)"
+
     return (
         f"[yellow]{location}Retry {attempt}/{max_attempts} for "
-        f"{file_name}{error_desc}[/yellow]"
+        f"{file_name}{error_desc}{waited}[/yellow]"
     )

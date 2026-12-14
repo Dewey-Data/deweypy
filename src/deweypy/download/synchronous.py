@@ -280,6 +280,7 @@ class DatasetDownloader:
                             exception=prev_exception,
                             page_num=page_num,
                             record_num=record_num,
+                            waited_seconds=attempt.retry_state.upcoming_sleep,
                         )
                     )
 
@@ -360,6 +361,10 @@ class DatasetDownloader:
         download. It does not raise for failed files; check `last_summary`
         afterwards (the command line exits with an error when any failed).
         """
+        # Start each run with no refreshed pages, so a listing denied in an earlier
+        # run (a key since restored, say) is fetched again.
+        self._fresh_links = FreshLinkCache()
+        self.last_summary = None
         metadata = self.metadata
         rprint(f"Metadata: {metadata}")
 

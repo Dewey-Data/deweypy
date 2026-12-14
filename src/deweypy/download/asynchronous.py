@@ -60,6 +60,7 @@ from deweypy.download.links import (
     AsyncFreshLinkCache,
     check_download_response,
     check_downloaded_size,
+    describe_error,
     is_refused_link_error,
     partial_file_opener,
     partial_file_path,
@@ -347,6 +348,9 @@ class AsyncDatasetDownloader:
         return description["dataset_slug"]
 
     async def download_all(self):
+        # Start each run with no refreshed pages, so a listing denied in an earlier
+        # run (a key since restored, say) is fetched again.
+        self._fresh_links = AsyncFreshLinkCache()
         log_queue: TwoColoredLogQueueType = TwoColoredQueue()
         logging_async_queue: TwoColoredAsyncLogQueueType = log_queue.async_q
         logging_sync_queue: TwoColoredSyncLogQueueType = log_queue.sync_q
@@ -580,14 +584,19 @@ class AsyncDatasetDownloader:
                 with attempt:
                     attempt_num, prev_exception = get_retry_info(attempt.retry_state)
                     if attempt_num > 1:
+                        reason = (
+                            describe_error(prev_exception)
+                            if prev_exception
+                            else "Unknown"
+                        )
+                        waited = attempt.retry_state.upcoming_sleep
                         limit = describe_wait_limit(self.retry_config)
-                        limit = f" ({limit})" if limit else ""
+                        limit = f", {limit}" if limit else ""
                         await log_queue.put(
                             Log(
                                 f"[yellow]Retry {attempt_num}/{self.retry_config.max_attempts} "
-                                f"fetching page {current_page_number}: "
-                                f"{type(prev_exception).__name__ if prev_exception else 'Unknown'}"
-                                f"{limit}[/yellow]"
+                                f"fetching page {current_page_number}: {reason} "
+                                f"(after waiting {waited:.0f}s{limit})[/yellow]"
                             )
                         )
                     data_response = await async_api_request(
@@ -862,6 +871,7 @@ class AsyncDatasetDownloader:
                                 exception=prev_exception,
                                 page_num=info.page_num,
                                 record_num=info.record_num,
+                                waited_seconds=attempt.retry_state.upcoming_sleep,
                             )
                         )
                     )
@@ -936,6 +946,7 @@ class AsyncDatasetDownloader:
                                 exception=prev_exception,
                                 page_num=info.page_num,
                                 record_num=info.record_num,
+                                waited_seconds=attempt.retry_state.upcoming_sleep,
                             )
                         )
                     )
