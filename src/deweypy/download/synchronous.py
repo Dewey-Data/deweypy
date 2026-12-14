@@ -48,6 +48,7 @@ from deweypy.download.links import (
     is_refused_link_error,
     partial_file_opener,
     partial_file_path,
+    place_without_replacing,
 )
 from deweypy.download.retries import (
     DEFAULT_RETRY_CONFIG,
@@ -199,7 +200,10 @@ class DatasetDownloader:
         # older version, an older version of this file, or another dataset's file,
         # since every dataset downloads into the same folder. It is replaced only
         # if this run saved it or `replace_mismatched` asks for it; otherwise it is
-        # left as it was and reported.
+        # left as it was and reported. Without permission to replace, the finished
+        # file is also placed so that one saved by another process while this one
+        # downloaded is kept (see `place_without_replacing`).
+        may_replace = not self.skip_existing or self.replace_mismatched
         if new_file_path.exists() and self.skip_existing:
             existing_size = new_file_path.stat().st_size
             if file_size_bytes is not None and existing_size == file_size_bytes:
@@ -209,20 +213,17 @@ class DatasetDownloader:
             with self._run_lock:
                 saved_this_run = new_file_path in self._saved_this_run
             if not (saved_this_run or self.replace_mismatched):
-                listed = (
-                    f"{file_size_bytes:,} bytes"
-                    if file_size_bytes is not None
-                    else "no size, so it can't be checked"
+                self._keep_existing_file(
+                    original_file_name=original_file_name,
+                    new_file_path=new_file_path,
+                    file_size_bytes=file_size_bytes,
+                    existing_size=existing_size,
+                    page_num=page_num,
+                    record_num=record_num,
+                    saved_meanwhile=False,
                 )
-                rprint(
-                    f"[red](page_num={page_num}, record_num={record_num}) Not "
-                    f"saving {original_file_name}: {new_file_path} already exists "
-                    f"({existing_size:,} bytes; the listing says {listed}) and may "
-                    f"be another dataset's file. It was left as it was.[/red]"
-                )
-                with self._run_lock:
-                    self._conflicting_file_names.append(original_file_name)
                 return (original_file_name, new_file_name, new_file_path, False)
+            may_replace = True
             rprint(
                 f"[yellow](page_num={page_num}, record_num={record_num}) File size "
                 f"did not match for file (so re-downloading): "
@@ -267,7 +268,23 @@ class DatasetDownloader:
                     if fresh_link is None:
                         raise
                     link = fresh_link
-            part_path.replace(new_file_path)
+            if may_replace:
+                part_path.replace(new_file_path)
+            elif not place_without_replacing(part_path, new_file_path):
+                # Another process saved this file while this one downloaded it.
+                existing_size = new_file_path.stat().st_size
+                if file_size_bytes is not None and existing_size == file_size_bytes:
+                    return (original_file_name, new_file_name, new_file_path, True)
+                self._keep_existing_file(
+                    original_file_name=original_file_name,
+                    new_file_path=new_file_path,
+                    file_size_bytes=file_size_bytes,
+                    existing_size=existing_size,
+                    page_num=page_num,
+                    record_num=record_num,
+                    saved_meanwhile=True,
+                )
+                return (original_file_name, new_file_name, new_file_path, False)
             with self._run_lock:
                 self._saved_this_run.add(new_file_path)
         except Exception as e:
@@ -282,6 +299,37 @@ class DatasetDownloader:
             part_path.unlink(missing_ok=True)
 
         return (original_file_name, new_file_name, new_file_path, True)
+
+    def _keep_existing_file(
+        self,
+        *,
+        original_file_name: str,
+        new_file_path: Path,
+        file_size_bytes: int | None,
+        existing_size: int,
+        page_num: int,
+        record_num: int,
+        saved_meanwhile: bool,
+    ) -> None:
+        """Report that `new_file_path` was kept rather than replaced, as a conflict."""
+        listed = (
+            f"{file_size_bytes:,} bytes"
+            if file_size_bytes is not None
+            else "no size, so it can't be checked"
+        )
+        when = (
+            "was saved by another download while this one ran"
+            if saved_meanwhile
+            else "already exists"
+        )
+        rprint(
+            f"[red](page_num={page_num}, record_num={record_num}) Not saving "
+            f"{original_file_name}: {new_file_path} {when} ({existing_size:,} "
+            f"bytes; the listing says {listed}) and may be another dataset's "
+            f"file. It was left as it was.[/red]"
+        )
+        with self._run_lock:
+            self._conflicting_file_names.append(original_file_name)
 
     def _download_with_retries(
         self,

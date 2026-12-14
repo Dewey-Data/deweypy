@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import gzip
 import logging
 import os
@@ -820,9 +821,9 @@ def exception_texts(exception: BaseException) -> list[str]:
     return texts
 
 
-def test_redact_urls_keeps_only_the_scheme_and_host() -> None:
+def test_redact_urls_replaces_each_url_whole() -> None:
     # Links carry a secret in the query string, a signature, or an ID in the path
-    # (`/api/v1/downloads/<id>/link`), so nothing after the host is kept.
+    # (`/api/v1/downloads/<id>/link`), so no part of a URL is kept.
     text = (
         f"Server error '503 Service Unavailable' for url '{LINK}'\n"
         "and https://bucket.example.com/key.parquet?X-Amz-Signature=abc#frag "
@@ -834,11 +835,8 @@ def test_redact_urls_keeps_only_the_scheme_and_host() -> None:
     redacted = redact_urls(text)
 
     assert redacted == (
-        "Server error '503 Service Unavailable' for url "
-        "'https://downloads.deweydata.io/<redacted>'\n"
-        "and https://bucket.example.com/<redacted> "
-        "and https://api.example.com/<redacted> "
-        "and https://example.com"
+        "Server error '503 Service Unavailable' for url '<redacted-url>\n"
+        "and <redacted-url> and <redacted-url> and <redacted-url>"
     )
 
 
@@ -1504,7 +1502,7 @@ def test_403_detail_is_printed_without_url_secrets() -> None:
             outputter=printed.append,
         )
         [line] = printed
-        assert "Link expired: https://downloads.deweydata.io/<redacted>" in line
+        assert "Link expired: <redacted-url>" in line
         assert_no_secret(line)
 
 
@@ -1520,18 +1518,33 @@ AWKWARD_URLS = [
     "https://downloads.deweydata.io/v1/files/a.csv#signature=TESTVALUE",
     "https://user:TESTVALUE@downloads.deweydata.io/v1/files/a.csv",
     "/v1/files/a.csv?expires=1&signature=TESTVALUE",
+    # Round 3: an apostrophe in the user info, and one in the query value.
+    "https://o'brien:TESTVALUE@example.org/report.csv?signature=DEMO",
+    "https://example.org/download?token=prefix'.TESTVALUE",
+]
+
+# How the server might quote a URL in its `detail` or `message`.
+URL_SETTINGS = [
+    "Link expired for '{url}'.",
+    'Link expired for "{url}".',
+    "Link expired for <{url}>",
+    "Link expired for ({url})",
+    "Link expired for {url}",
+    "Link expired for {url} and {url}, so get a new one",
+    "Link expired for {url}\nalso https://example.org/b?sig=DEMO",
 ]
 
 
+@pytest.mark.parametrize("setting", URL_SETTINGS)
 @pytest.mark.parametrize("url", AWKWARD_URLS)
 @pytest.mark.parametrize("key", ["detail", "message"])
-def test_403_detail_with_an_awkward_url_shows_no_query(url: str, key: str) -> None:
+def test_403_detail_with_an_awkward_url_shows_no_query(
+    url: str, key: str, setting: str
+) -> None:
     from deweypy.download.errors import potentially_augment_error
 
     request = httpx.Request("GET", LINK)
-    response = httpx.Response(
-        403, json={key: f"Link expired for '{url}'."}, request=request
-    )
+    response = httpx.Response(403, json={key: setting.format(url=url)}, request=request)
     printed: list[str] = []
     potentially_augment_error(
         httpx.HTTPStatusError("denied", request=request, response=response),
@@ -1539,8 +1552,37 @@ def test_403_detail_with_an_awkward_url_shows_no_query(url: str, key: str) -> No
     )
     [line] = printed
     assert "TESTVALUE" not in line
+    assert "DEMO" not in line
     assert "signature" not in line
+    assert "brien" not in line
     assert line.startswith("[red]403 (Not Permitted) More Info: Link expired for ")
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://o'brien:TESTVALUE@example.org/report.csv?signature=DEMO",
+        "https://example.org/download?token=prefix'.TESTVALUE",
+        "https://downloads.deweydata.io/v1/files/report's.csv?signature=TESTVALUE",
+    ],
+)
+@pytest.mark.parametrize("key", ["detail", "message"])
+def test_403_detail_from_an_httpx_url_is_redacted_whole(url: str, key: str) -> None:
+    # The reviewers' cases, as the server would quote the URL httpx requested.
+    from deweypy.download.errors import potentially_augment_error
+
+    request = httpx.Request("GET", httpx.URL(url))
+    response = httpx.Response(
+        403, json={key: f"Link expired: {request.url}"}, request=request
+    )
+    printed: list[str] = []
+    potentially_augment_error(
+        httpx.HTTPStatusError("denied", request=request, response=response),
+        outputter=printed.append,
+    )
+    assert printed == [
+        "[red]403 (Not Permitted) More Info: Link expired: <redacted-url>[/red]"
+    ]
 
 
 def test_403_detail_from_an_httpx_url_with_an_apostrophe_shows_no_query() -> None:
@@ -1562,15 +1604,26 @@ def test_403_detail_from_an_httpx_url_with_an_apostrophe_shows_no_query() -> Non
         )
         [line] = printed
         assert "TESTVALUE" not in line
-        assert "Link expired: https://downloads.deweydata.io/<redacted>" in line
+        assert (
+            line
+            == "[red]403 (Not Permitted) More Info: Link expired: <redacted-url>[/red]"
+        )
 
 
-def test_redact_urls_keeps_a_quoted_urls_closing_quote() -> None:
-    assert redact_urls(f"for url '{LINK}'.") == (
-        "for url 'https://downloads.deweydata.io/<redacted>'."
+def test_redact_urls_takes_a_url_to_the_next_whitespace() -> None:
+    # A quote or full stop after a URL can't be told from one inside it, so it goes
+    # with the URL; the text around it is kept.
+    assert redact_urls(f"for url '{LINK}'. Try again") == (
+        "for url '<redacted-url> Try again"
     )
     assert redact_urls("see https://example.com and what? ok") == (
-        "see https://example.com and what? ok"
+        "see <redacted-url> and what? ok"
+    )
+    assert redact_urls(f"ends with {LINK}") == "ends with <redacted-url>"
+    assert redact_urls("no URL here") == "no URL here"
+    # A `key=value` outside a URL is redacted too.
+    assert redact_urls("retry with token=TESTVALUE later") == (
+        "retry with <redacted> later"
     )
 
 
@@ -1811,3 +1864,204 @@ def test_download_command_passes_replace_mismatched(
     download_command("some-dataset", **common)
     download_command("some-dataset", **common, replace_mismatched=True)
     assert seen == [False, True]
+
+
+# --- Another process saving the same file during a download -------------------------
+#
+# Two `dewey download` runs into the same folder can both find a file missing, both
+# download it, and finish one after the other. Without permission to replace, the one
+# that finishes second must keep the first one's file.
+
+OTHER_LINK = "https://downloads.deweydata.io/v1/files/other-file?secret=other"
+
+
+@pytest.fixture(params=["hard-link", "link-refused", "no-link"])
+def link_support(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> str:
+    """Hard links work, are refused by the file system (FAT, some shares), or
+    don't exist on the platform. The last two use the exclusive-create fallback."""
+    if request.param == "link-refused":
+
+        def refuse(src: object, dst: object) -> None:
+            raise OSError(errno.EPERM, "Operation not permitted")
+
+        monkeypatch.setattr(os, "link", refuse)
+    elif request.param == "no-link":
+        monkeypatch.delattr(os, "link")
+    return cast(str, request.param)
+
+
+def save_meanwhile(path: Path, content: bytes, response: httpx.Response) -> Any:
+    """A side effect that saves `content` at `path`, as another process finishing
+    first would, and then answers with `response`."""
+
+    def side_effect(request: httpx.Request) -> httpx.Response:
+        path.write_bytes(content)
+        return response
+
+    return side_effect
+
+
+@respx.mock
+def test_sync_keeps_a_file_another_downloader_saved_during_the_download(
+    tmp_path: Path, link_support: str
+) -> None:
+    # The reviewer's ordering: B finds no file, then A saves its file while B is
+    # downloading. B must report a conflict and keep A's bytes.
+    a_results: list[list[bool]] = []
+
+    def a_finishes_first(request: httpx.Request) -> httpx.Response:
+        a_results.append(download_many_sync(tmp_path, [(OTHER_LINK, FILE_NAME, 3)]))
+        return httpx.Response(200, content=b"bbbb")
+
+    respx.get(OTHER_LINK).respond(200, content=b"aaa")
+    respx.get(LINK).mock(side_effect=a_finishes_first)
+    downloader_b = DatasetDownloader("some-dataset")
+
+    results = download_many_sync(
+        tmp_path, [(LINK, FILE_NAME, 4)], downloader=downloader_b
+    )
+
+    assert a_results == [[True]]
+    assert results == [False]
+    assert (tmp_path / FILE_NAME).read_bytes() == b"aaa"
+    assert [p.name for p in tmp_path.iterdir()] == [FILE_NAME]
+    assert downloader_b._conflicting_file_names == [FILE_NAME]
+    assert tmp_path / FILE_NAME not in downloader_b._saved_this_run
+
+
+@respx.mock
+def test_sync_cli_reports_a_file_saved_by_another_run_as_a_conflict(
+    tmp_path: Path, cli_context: None, link_support: str
+) -> None:
+    root = tmp_path / "downloads"
+    shared = root / "dataset-slug" / SHARED_NAME
+    route_b = offer("dataset-b", b"bbbb")
+    route_b.mock(
+        side_effect=save_meanwhile(shared, b"aaa", httpx.Response(200, content=b"bbbb"))
+    )
+
+    result = run_cli(root, "dataset-b")
+
+    assert result.exit_code == 1, result.output
+    assert shared.read_bytes() == b"aaa"
+    assert sorted(p.name for p in shared.parent.iterdir()) == [SHARED_NAME]
+    output = cli_output(result)
+    assert "was saved by another download while this one ran" in output
+    assert "1 of 1 files were not saved" in output
+    assert "--replace-mismatched" in output
+    assert "Data is downloaded!" not in output
+
+
+@respx.mock
+def test_sync_counts_a_matching_file_saved_meanwhile_as_downloaded(
+    tmp_path: Path, link_support: str
+) -> None:
+    # Another run of the same dataset saved the same file first: it has the listed
+    # size, so it counts as downloaded, as it would have before the download.
+    respx.get(LINK).mock(
+        side_effect=save_meanwhile(
+            tmp_path / FILE_NAME, CONTENT, httpx.Response(200, content=CONTENT)
+        )
+    )
+    downloader = DatasetDownloader("some-dataset")
+
+    assert download_many_sync(
+        tmp_path, [(LINK, FILE_NAME, len(CONTENT))], downloader=downloader
+    ) == [True]
+    assert_saved(tmp_path)
+    assert downloader._conflicting_file_names == []
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    ("skip_existing", "replace_mismatched"),
+    [(True, True), (False, False)],
+    ids=["replace-mismatched", "no-skip-existing"],
+)
+def test_sync_replaces_a_file_saved_meanwhile_when_asked_to(
+    tmp_path: Path, skip_existing: bool, replace_mismatched: bool
+) -> None:
+    respx.get(LINK).mock(
+        side_effect=save_meanwhile(
+            tmp_path / FILE_NAME, b"aaa", httpx.Response(200, content=CONTENT)
+        )
+    )
+
+    assert download_many_sync(
+        tmp_path,
+        [(LINK, FILE_NAME, len(CONTENT))],
+        skip_existing=skip_existing,
+        replace_mismatched=replace_mismatched,
+    ) == [True]
+    assert_saved(tmp_path)
+
+
+def test_place_without_replacing_fallback_removes_its_placeholder_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from deweypy.download.links import place_without_replacing
+
+    monkeypatch.delattr(os, "link")
+
+    def fail(src: object, dst: object) -> None:
+        raise PermissionError(errno.EACCES, "denied")
+
+    monkeypatch.setattr(os, "replace", fail)
+    part = tmp_path / ".part"
+    part.write_bytes(CONTENT)
+    final = tmp_path / FILE_NAME
+
+    with pytest.raises(PermissionError):
+        place_without_replacing(part, final)
+    assert not final.exists()
+    assert part.read_bytes() == CONTENT
+
+
+def test_place_without_replacing_raises_other_link_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Only "hard links aren't supported" falls back; a full disk is an error.
+    from deweypy.download.links import place_without_replacing
+
+    def no_space(src: object, dst: object) -> None:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(os, "link", no_space)
+    part = tmp_path / ".part"
+    part.write_bytes(CONTENT)
+
+    with pytest.raises(OSError, match="No space"):
+        place_without_replacing(part, tmp_path / FILE_NAME)
+    assert [p.name for p in tmp_path.iterdir()] == [".part"]
+
+
+@pytest.mark.parametrize("existing", ["file", "dangling-symlink"])
+def test_place_without_replacing_keeps_what_is_there(
+    tmp_path: Path, link_support: str, existing: str
+) -> None:
+    from deweypy.download.links import place_without_replacing
+
+    part = tmp_path / ".part"
+    part.write_bytes(CONTENT)
+    final = tmp_path / FILE_NAME
+    if existing == "file":
+        final.write_bytes(b"winner")
+    else:
+        try:
+            final.symlink_to(tmp_path / "missing")
+        except OSError:
+            pytest.skip("symlinks unavailable")
+
+    assert place_without_replacing(part, final) is False
+    assert part.read_bytes() == CONTENT
+    if existing == "file":
+        assert final.read_bytes() == b"winner"
+    else:
+        assert final.is_symlink()
+
+    final.unlink()
+    assert place_without_replacing(part, final) is True
+    assert final.read_bytes() == CONTENT
+    assert not part.exists()
