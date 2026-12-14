@@ -36,5 +36,6 @@ python -m deweypy --api-key <YOUR_API_KEY> speedy-download <FOLDER_ID>
 ```
 - `--partition-key-before` includes all partitions up to and including the given date.
 - `--partition-key-after` includes all partitions from and including the given date onward.
+- The `download` command (not `speedy-download`) saves every dataset into the same `dataset-slug` folder inside the download directory. If that folder already has a file with the same name as one of this dataset's files but a different size (or the listing gives no size to compare), the file is kept, reported, and the command exits with status 1. To keep both, download each dataset into its own directory: `python -m deweypy --download-directory <new folder> download <FOLDER_ID>`. To replace the existing files with this dataset's files, add `--replace-mismatched`. A file that matches the listed size counts as already downloaded and is skipped.
 ### Working with data post-download
 For guidance on analyzing your downloaded data, check out the [provided notebook tutorial](https://github.com/Dewey-Data/deweypy/blob/main/notebook-examples/customized-monthly-patterns.ipynb). It demonstrates how to work with Polars, Pandas, and DuckDB, and includes methods for exporting data to Parquet format for more efficient downstream analysis.

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Literal, cast
+from typing import Annotated, Literal, cast
 
 import httpx
 import typer
@@ -183,6 +183,18 @@ def download(
         min=1,
         help="Maximum number of retry attempts for failed downloads.",
     ),
+    replace_mismatched: Annotated[
+        bool,
+        typer.Option(
+            "--replace-mismatched",
+            help=(
+                "Replace an existing file whose size doesn't match the listing (or "
+                "that has no listed size). Every dataset downloads into the same "
+                "folder, so by default such a file is kept, reported and the "
+                "command exits with status 1."
+            ),
+        ),
+    ] = False,
 ):
     rprint("Hello from `download`!")
 
@@ -192,6 +204,7 @@ def download(
         partition_key_before=partition_key_before,
         skip_existing=skip_existing,
         max_retries=max_retries,
+        replace_mismatched=replace_mismatched,
     )
     downloader.download()
     summary = downloader.last_summary

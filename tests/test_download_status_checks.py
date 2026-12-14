@@ -70,6 +70,7 @@ def download_many_sync(
     items: list[Item],
     *,
     skip_existing: bool = True,
+    replace_mismatched: bool = False,
     modified_at: str | None = None,
     errors: list[BaseException] | None = None,
     downloader: DatasetDownloader | None = None,
@@ -80,7 +81,11 @@ def download_many_sync(
     than raising them, so `errors` stays empty.
     """
     if downloader is None:
-        downloader = DatasetDownloader("some-dataset", skip_existing=skip_existing)
+        downloader = DatasetDownloader(
+            "some-dataset",
+            skip_existing=skip_existing,
+            replace_mismatched=replace_mismatched,
+        )
     downloader.retry_config = FAST_RETRIES
     progress = Progress()
     overall_task = progress.add_task("Overall", total=None, filename="All")
@@ -113,6 +118,7 @@ def download_many_async(
     items: list[Item],
     *,
     skip_existing: bool = True,
+    replace_mismatched: bool = False,
     modified_at: str | None = None,
     errors: list[BaseException] | None = None,
     downloader: AsyncDatasetDownloader | None = None,
@@ -122,6 +128,8 @@ def download_many_async(
 
     Every item is listed with `modified_at`; the exception each failed download
     raised goes in `errors`, and every message sent to the log queue in `logs`.
+    The async client always replaces a mismatched file (it downloads each dataset
+    into its own folder), so `replace_mismatched` changes nothing here.
     """
     if downloader is None:
         downloader = AsyncDatasetDownloader("some-dataset", skip_existing=skip_existing)
@@ -178,9 +186,13 @@ def download_sync(
     link: str = LINK,
     size: int | None = len(CONTENT),
     skip_existing: bool = True,
+    replace_mismatched: bool = False,
 ) -> bool:
     [success] = download_many_sync(
-        tmp_path, [(link, FILE_NAME, size)], skip_existing=skip_existing
+        tmp_path,
+        [(link, FILE_NAME, size)],
+        skip_existing=skip_existing,
+        replace_mismatched=replace_mismatched,
     )
     return success
 
@@ -191,9 +203,13 @@ def download_async(
     link: str = LINK,
     size: int | None = len(CONTENT),
     skip_existing: bool = True,
+    replace_mismatched: bool = False,
 ) -> bool:
     [success] = download_many_async(
-        tmp_path, [(link, FILE_NAME, size)], skip_existing=skip_existing
+        tmp_path,
+        [(link, FILE_NAME, size)],
+        skip_existing=skip_existing,
+        replace_mismatched=replace_mismatched,
     )
     return success
 
@@ -381,13 +397,19 @@ def test_failed_download_keeps_an_existing_file_untouched(
 
 
 @respx.mock
-def test_sync_redownloads_a_saved_error_page(tmp_path: Path) -> None:
-    # Older versions saved error pages under the final name. With `skip_existing`,
-    # a file of the wrong size is downloaded again instead of being kept.
-    (tmp_path / FILE_NAME).write_text("<Error><Code>AccessDenied</Code></Error>")
-    respx.get(LINK).respond(200, content=CONTENT)
+def test_sync_redownloads_a_saved_error_page_when_asked(tmp_path: Path) -> None:
+    # Older versions saved error pages under the final name. By default a file of
+    # the wrong size is kept (it may be another dataset's); `replace_mismatched`
+    # downloads it again.
+    error_page = "<Error><Code>AccessDenied</Code></Error>"
+    (tmp_path / FILE_NAME).write_text(error_page)
+    route = respx.get(LINK).respond(200, content=CONTENT)
 
-    assert download_sync(tmp_path) is True
+    assert download_sync(tmp_path) is False
+    assert (tmp_path / FILE_NAME).read_text() == error_page
+    assert route.call_count == 0
+
+    assert download_sync(tmp_path, replace_mismatched=True) is True
     assert_saved(tmp_path)
 
 
@@ -686,8 +708,8 @@ def test_file_without_a_listed_size_is_downloaded(
     assert_saved(tmp_path)
 
     # With nothing to compare, an existing file isn't known to be complete, so it
-    # is fetched again.
-    assert download(tmp_path, size=None) is True
+    # is fetched again (by the sync client only when asked to replace it).
+    assert download(tmp_path, size=None, replace_mismatched=True) is True
     assert route.call_count == 2
 
 
@@ -1021,7 +1043,7 @@ def test_replacing_a_file_keeps_its_permissions(
     existing.chmod(0o600)
     respx.get(LINK).respond(200, content=CONTENT)
 
-    assert download(tmp_path) is True
+    assert download(tmp_path, replace_mismatched=True) is True
     assert existing.read_bytes() == CONTENT
     assert stat.S_IMODE(existing.stat().st_mode) == 0o600
 
@@ -1236,7 +1258,7 @@ def test_temporary_file_has_the_final_mode_before_any_data(
         )
     )
 
-    assert download(tmp_path) is True
+    assert download(tmp_path, replace_mismatched=True) is True
     assert stream.modes == [expected]
     assert stat.S_IMODE((tmp_path / FILE_NAME).stat().st_mode) == expected
 
@@ -1303,7 +1325,7 @@ def test_an_existing_file_can_be_replaced_without_fchmod(
     existing = tmp_path / "data.csv"
     existing.write_bytes(b"old")
     part = tmp_path / "data.part"
-    monkeypatch.delattr(os, "fchmod")
+    monkeypatch.delattr(os, "fchmod", raising=False)
 
     with open(part, "wb", opener=partial_file_opener(existing)) as f:
         f.write(b"new")
@@ -1322,7 +1344,9 @@ def test_windows_never_makes_the_temporary_file_read_only(
     existing.chmod(0o444)
     part = tmp_path / "data.part"
     calls: list[int] = []
-    monkeypatch.setattr(os, "fchmod", lambda fd, mode: calls.append(mode))
+    monkeypatch.setattr(
+        os, "fchmod", lambda fd, mode: calls.append(mode), raising=False
+    )
     monkeypatch.setattr(
         "deweypy.download.links._can_set_permission_bits",
         lambda: False,
@@ -1484,6 +1508,72 @@ def test_403_detail_is_printed_without_url_secrets() -> None:
         assert_no_secret(line)
 
 
+# URLs that end the old pattern early (an apostrophe, a space or a double quote in
+# the path), carry a password, or have no scheme. None may show its query.
+AWKWARD_URLS = [
+    "https://downloads.deweydata.io/v1/files/report's.csv?signature=TESTVALUE",
+    "https://downloads.deweydata.io/v1/files/report'?signature=TESTVALUE",
+    "https://downloads.deweydata.io/v1/files/report' s.csv?signature=TESTVALUE",
+    "https://downloads.deweydata.io/v1/files/report final.csv?signature=TESTVALUE",
+    'https://downloads.deweydata.io/v1/files/report".csv?signature=TESTVALUE',
+    "https://downloads.deweydata.io/v1/files/(report).csv?signature=TESTVALUE",
+    "https://downloads.deweydata.io/v1/files/a.csv#signature=TESTVALUE",
+    "https://user:TESTVALUE@downloads.deweydata.io/v1/files/a.csv",
+    "/v1/files/a.csv?expires=1&signature=TESTVALUE",
+]
+
+
+@pytest.mark.parametrize("url", AWKWARD_URLS)
+@pytest.mark.parametrize("key", ["detail", "message"])
+def test_403_detail_with_an_awkward_url_shows_no_query(url: str, key: str) -> None:
+    from deweypy.download.errors import potentially_augment_error
+
+    request = httpx.Request("GET", LINK)
+    response = httpx.Response(
+        403, json={key: f"Link expired for '{url}'."}, request=request
+    )
+    printed: list[str] = []
+    potentially_augment_error(
+        httpx.HTTPStatusError("denied", request=request, response=response),
+        outputter=printed.append,
+    )
+    [line] = printed
+    assert "TESTVALUE" not in line
+    assert "signature" not in line
+    assert line.startswith("[red]403 (Not Permitted) More Info: Link expired for ")
+
+
+def test_403_detail_from_an_httpx_url_with_an_apostrophe_shows_no_query() -> None:
+    # The reviewer's case: the server quotes the URL httpx requested.
+    from deweypy.download.errors import potentially_augment_error
+
+    url = httpx.URL(
+        "https://downloads.deweydata.io/v1/files/report's.csv?signature=TESTVALUE"
+    )
+    request = httpx.Request("GET", url)
+    for key in ("detail", "message"):
+        response = httpx.Response(
+            403, json={key: f"Link expired: {url}"}, request=request
+        )
+        printed: list[str] = []
+        potentially_augment_error(
+            httpx.HTTPStatusError("denied", request=request, response=response),
+            outputter=printed.append,
+        )
+        [line] = printed
+        assert "TESTVALUE" not in line
+        assert "Link expired: https://downloads.deweydata.io/<redacted>" in line
+
+
+def test_redact_urls_keeps_a_quoted_urls_closing_quote() -> None:
+    assert redact_urls(f"for url '{LINK}'.") == (
+        "for url 'https://downloads.deweydata.io/<redacted>'."
+    )
+    assert redact_urls("see https://example.com and what? ok") == (
+        "see https://example.com and what? ok"
+    )
+
+
 @respx.mock
 def test_retry_after_a_dropped_connection_can_replace_a_read_only_file(
     download: Download, tmp_path: Path
@@ -1497,6 +1587,227 @@ def test_retry_after_a_dropped_connection_can_replace_a_read_only_file(
         side_effect=[dropped_connection(), httpx.Response(200, content=CONTENT)]
     )
 
-    assert download(tmp_path) is True
+    saved = download(tmp_path, replace_mismatched=True)
+
+    if os.name == "nt":
+        # Windows can't replace a read-only file, so the download fails, but the
+        # old file stays as it was and no temporary file is left behind.
+        assert saved is False
+        assert existing.read_bytes() == b"older"
+        assert [p.name for p in tmp_path.iterdir()] == [FILE_NAME]
+    else:
+        assert saved is True
+        assert_saved(tmp_path)
+        assert stat.S_IMODE(existing.stat().st_mode) == 0o444
+
+
+# --- Datasets sharing the sync download folder --------------------------------------
+#
+# `dewey download` saves every dataset under `<download directory>/dataset-slug/`,
+# as versions before 0.9.0 did, so two datasets with a file of the same name meet
+# there. A different file already in the folder is kept unless the user asks for it
+# to be replaced.
+
+SHARED_NAME = "data.csv"
+CLI_API_KEY = "test-api-key-0123456789abcdef"
+
+
+@pytest.fixture
+def cli_context(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Put back whatever the CLI sets on `main_context` once the test is done."""
+    for name in (
+        "entrypoint",
+        "_api_key",
+        "api_key_source",
+        "api_key_repr_preview",
+        "_download_directory",
+        "download_directory_source",
+        "download_directory_repr_preview",
+    ):
+        monkeypatch.setattr(main_context, name, getattr(main_context, name))
+
+
+def offer(
+    dataset_id: str, content: bytes, *, size: int | None | str = "listed"
+) -> respx.Route:
+    """Mock `dataset_id` as listing one file, `SHARED_NAME`, with `content`.
+
+    Returns the route for the file itself. `size` is the listed size: the
+    content's length by default, or `None` for no listed size.
+    """
+    base = f"https://api.deweydata.io/api/v1/external/data/{dataset_id}"
+    respx.get(f"{base}/metadata").respond(
+        json={
+            "partition_column": None,
+            "partition_aggregation": None,
+            "total_files": 1,
+            "total_size": len(content),
+        }
+    )
+    link = f"https://downloads.deweydata.io/v1/files/{dataset_id}?secret=first"
+    item: dict[str, Any] = {"link": link, "file_name": SHARED_NAME}
+    if size is not None:
+        item["file_size_bytes"] = len(content) if size == "listed" else size
+    respx.get(f"{base}/files").mock(return_value=files_page_of([item]))
+    return respx.get(link).respond(200, content=content)
+
+
+def run_cli(root: Path, dataset_id: str, *extra: str) -> Any:
+    from typer.testing import CliRunner
+
+    from deweypy.app import app
+
+    return CliRunner().invoke(
+        app,
+        [
+            "--api-key",
+            CLI_API_KEY,
+            "--download-directory",
+            str(root),
+            "download",
+            dataset_id,
+            "--max-retries",
+            "1",
+            *extra,
+        ],
+    )
+
+
+def cli_output(result: Any) -> str:
+    return " ".join(result.output.split())
+
+
+@respx.mock
+def test_sync_cli_keeps_another_datasets_file_across_runs(
+    tmp_path: Path, cli_context: None
+) -> None:
+    root = tmp_path / "downloads"
+    shared = root / "dataset-slug" / SHARED_NAME
+    route_a = offer("dataset-a", b"aaa")
+    route_b = offer("dataset-b", b"bbbb")
+    route_c = offer("dataset-c", b"cccc")
+
+    first = run_cli(root, "dataset-a")
+    assert first.exit_code == 0, first.output
+    assert shared.read_bytes() == b"aaa"
+
+    # Dataset B lists a different `data.csv`: A's copy is kept, B's isn't fetched,
+    # and the run fails and says how to keep both or replace it.
+    second = run_cli(root, "dataset-b")
+    assert second.exit_code == 1, second.output
+    assert shared.read_bytes() == b"aaa"
+    assert route_b.call_count == 0
+    output = cli_output(second)
+    assert f"Not saving {SHARED_NAME}" in output
+    assert "1 of 1 files were not saved" in output
+    assert "dewey --download-directory <new folder> download dataset-b" in output
+    assert "--replace-mismatched" in output
+    assert "Data is downloaded!" not in output
+    assert_no_secret(output)
+
+    # Dataset C too, in a later run.
+    third = run_cli(root, "dataset-c")
+    assert third.exit_code == 1, third.output
+    assert shared.read_bytes() == b"aaa"
+    assert route_c.call_count == 0
+    assert route_a.call_count == 1
+
+    # A fresh download directory keeps both.
+    fresh_root = tmp_path / "dataset-b-downloads"
+    fourth = run_cli(fresh_root, "dataset-b")
+    assert fourth.exit_code == 0, fourth.output
+    assert (fresh_root / "dataset-slug" / SHARED_NAME).read_bytes() == b"bbbb"
+    assert shared.read_bytes() == b"aaa"
+    assert sorted(p.name for p in shared.parent.iterdir()) == [SHARED_NAME]
+
+
+@respx.mock
+def test_sync_cli_replace_mismatched_replaces_the_existing_file(
+    tmp_path: Path, cli_context: None
+) -> None:
+    root = tmp_path / "downloads"
+    shared = root / "dataset-slug" / SHARED_NAME
+    offer("dataset-a", b"aaa")
+    route_b = offer("dataset-b", b"bbbb")
+    route_c = offer("dataset-c", b"cccc")
+
+    assert run_cli(root, "dataset-a").exit_code == 0
+    replaced = run_cli(root, "dataset-b", "--replace-mismatched")
+    assert replaced.exit_code == 0, replaced.output
+    assert shared.read_bytes() == b"bbbb"
+    assert route_b.call_count == 1
+    assert sorted(p.name for p in shared.parent.iterdir()) == [SHARED_NAME]
+
+    # A file of the listed size counts as already saved, as it did before 0.9.0:
+    # the size is all there is to compare.
+    same_size = run_cli(root, "dataset-c")
+    assert same_size.exit_code == 0, same_size.output
+    assert shared.read_bytes() == b"bbbb"
+    assert route_c.call_count == 0
+
+
+@respx.mock
+def test_sync_keeps_an_existing_file_when_the_listing_has_no_size(
+    full_download_setup: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    shared = full_download_setup / "dataset-slug" / FILE_NAME
+    shared.parent.mkdir()
+    shared.write_bytes(b"another dataset's file")
+    respx.get(FILES_URL).mock(
+        return_value=files_page_of([{"link": LINK, "file_name": FILE_NAME}])
+    )
+    route = respx.get(LINK).respond(200, content=CONTENT)
+
+    summary = sync_full_download(full_download_setup)
+
+    assert summary == DownloadSummary(
+        files_listed=1,
+        successful_downloads=0,
+        failed_file_names=(FILE_NAME,),
+        conflicting_file_names=(FILE_NAME,),
+    )
+    assert shared.read_bytes() == b"another dataset's file"
+    assert route.call_count == 0
+    output = " ".join(capsys.readouterr().out.split())
+    assert "no size, so it can't be checked" in output
+    assert "failed to download. Run the download again" not in output
+
+
+@respx.mock
+def test_sync_replaces_a_file_it_saved_earlier_in_the_same_run(
+    tmp_path: Path,
+) -> None:
+    # Without a listed size, a file this downloader saved in this run is its own,
+    # so it may be saved again; another downloader's run keeps it.
+    route = respx.get(LINK).respond(200, content=CONTENT)
+    downloader = DatasetDownloader("some-dataset")
+    item: Item = (LINK, FILE_NAME, None)
+
+    assert download_many_sync(tmp_path, [item], downloader=downloader) == [True]
+    assert download_many_sync(tmp_path, [item], downloader=downloader) == [True]
+    assert route.call_count == 2
     assert_saved(tmp_path)
-    assert stat.S_IMODE(existing.stat().st_mode) == 0o444
+
+    assert download_many_sync(tmp_path, [item]) == [False]
+    assert route.call_count == 2
+    assert_saved(tmp_path)
+
+
+def test_download_command_passes_replace_mismatched(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[bool] = []
+
+    def record(self: DatasetDownloader) -> None:
+        seen.append(self.replace_mismatched)
+
+    monkeypatch.setattr(DatasetDownloader, "download", record)
+    common: dict[str, Any] = {
+        "partition_key_after": None,
+        "partition_key_before": None,
+        "skip_existing": True,
+        "max_retries": 1,
+    }
+    download_command("some-dataset", **common)
+    download_command("some-dataset", **common, replace_mismatched=True)
+    assert seen == [False, True]

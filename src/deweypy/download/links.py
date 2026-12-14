@@ -27,11 +27,30 @@ FRESH_LINK_REFUSED_WINDOW_SECONDS: float = 600.0
 # saved file matches the size in the file listing.
 IDENTITY_ENCODING_HEADERS: dict[str, str] = {"Accept-Encoding": "identity"}
 
-# Everything in a URL after its scheme and host: the path, query string and
-# fragment, which carry a download link's ID or secret or a storage URL's signature.
-_URL_SECRET_PATTERN: Final = re.compile(
-    r"(?P<base>\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s'\"<>/?#]+)[/?#][^\s'\"<>]*"
+# A URL: its scheme, any user info (which can hold a password), its host, and
+# everything after the host. The path, query string and fragment carry a download
+# link's ID or secret or a storage URL's signature. The part after the host runs
+# to the next whitespace, double quote or angle bracket, or to an apostrophe that
+# closes a quoted URL (one followed by whitespace, punctuation or the end). An
+# apostrophe inside a file's name (`report's.csv`) doesn't end it, so the query
+# after it is redacted too.
+_URL_PATTERN: Final = re.compile(
+    r"(?P<scheme>\b[a-zA-Z][a-zA-Z0-9+.-]*://)"
+    r"(?P<userinfo>[^\s/?#@'\"<>\\]*@)?"
+    r"(?P<host>[^\s/?#@'\"<>\\]*)"
+    r"(?P<rest>[/?#\\](?:[^\s\"<>']|'(?![\s,.;:!?)\]}]|$))*)?"
 )
+
+# A query string or fragment with a `key=value` in it, left over when a URL was cut
+# short by a space or quote in its path, or written without a scheme.
+_LEFTOVER_QUERY_PATTERN: Final = re.compile(r"(?P<lead>[?#&])[^\s\"<>]*=[^\s\"<>]*")
+
+
+def _redact_url(match: re.Match[str]) -> str:
+    base = match["scheme"] + match["host"]
+    if match["userinfo"] or match["rest"]:
+        return f"{base}/<redacted>"
+    return base
 
 
 def redact_urls(text: str) -> str:
@@ -40,9 +59,11 @@ def redact_urls(text: str) -> str:
     Download links carry a secret in the query string or an ID in the path
     (`/api/v1/downloads/<id>/link`), and the storage URLs they redirect to carry a
     signature, so no part after the host may be printed or put in an exception's
-    message.
+    message. Any query string left over (from a URL with a space or quote in its
+    path, say) is removed too.
     """
-    return _URL_SECRET_PATTERN.sub(r"\g<base>/<redacted>", text)
+    text = _URL_PATTERN.sub(_redact_url, text)
+    return _LEFTOVER_QUERY_PATTERN.sub(r"\g<lead><redacted>", text)
 
 
 def describe_error(exception: BaseException) -> str:
