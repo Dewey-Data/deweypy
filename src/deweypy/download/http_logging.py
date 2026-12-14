@@ -22,6 +22,7 @@ HTTP_LOGGER_NAMES: tuple[str, ...] = (
     "httpcore.http11",
     "httpcore.http2",
     "httpcore.proxy",
+    "httpcore.socks",
 )
 
 

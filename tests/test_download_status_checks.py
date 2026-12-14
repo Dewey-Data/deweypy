@@ -1448,3 +1448,21 @@ def test_403_detail_is_printed_without_url_secrets() -> None:
         [line] = printed
         assert "Link expired: https://downloads.deweydata.io/<redacted>" in line
         assert_no_secret(line)
+
+
+@respx.mock
+def test_retry_after_a_dropped_connection_can_replace_a_read_only_file(
+    download: Download, tmp_path: Path
+) -> None:
+    # The first attempt's temporary file takes the read-only mode before the
+    # connection drops; the retry must still be able to write its own.
+    existing = tmp_path / FILE_NAME
+    existing.write_bytes(b"older")
+    existing.chmod(0o444)
+    respx.get(LINK).mock(
+        side_effect=[dropped_connection(), httpx.Response(200, content=CONTENT)]
+    )
+
+    assert download(tmp_path) is True
+    assert_saved(tmp_path)
+    assert stat.S_IMODE(existing.stat().st_mode) == 0o444

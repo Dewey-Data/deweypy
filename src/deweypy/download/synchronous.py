@@ -364,6 +364,7 @@ class DatasetDownloader:
         # Start each run with no refreshed pages, so a listing denied in an earlier
         # run (a key since restored, say) is fetched again.
         self._fresh_links = FreshLinkCache()
+        self.last_summary = None
         metadata = self.metadata
         rprint(f"Metadata: {metadata}")
 

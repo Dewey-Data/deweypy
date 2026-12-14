@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import re
 import stat
@@ -125,6 +126,12 @@ def partial_file_opener(
         existing_mode = None
 
     def opener(file: str, flags: int) -> int:
+        # A retry of this transfer opens its temporary file again, which an earlier
+        # attempt may have made read-only (when replacing a read-only file), so
+        # start from no file. The name is this transfer's own, so nothing else's
+        # file is removed.
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(file)
         if existing_mode is None:
             return os.open(file, flags, 0o666)
         # Owner-only until the exact mode is set, so the umask can't widen it.
