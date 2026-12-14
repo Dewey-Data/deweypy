@@ -3,8 +3,11 @@ from __future__ import annotations
 import httpx
 from rich import print as rprint
 
+from deweypy.download.links import redact_urls
+
 
 def potentially_augment_error(exception: Exception, *, outputter=rprint) -> None:
+    # A 403's `detail` can quote the refused link, so any URL in it is redacted.
     o = outputter
 
     if isinstance(exception, httpx.HTTPStatusError):
@@ -20,6 +23,12 @@ def potentially_augment_error(exception: Exception, *, outputter=rprint) -> None
                 pass
             else:
                 if isinstance(data, dict) and "detail" in data:
-                    o(f"[red]403 (Not Permitted) More Info: {data['detail']}[/red]")
+                    o(
+                        "[red]403 (Not Permitted) More Info: "
+                        f"{redact_urls(str(data['detail']))}[/red]"
+                    )
                 elif isinstance(data, dict) and "message" in data:
-                    o(f"[red]403 (Not Permitted) More Info: {data['message']}[/red]")
+                    o(
+                        "[red]403 (Not Permitted) More Info: "
+                        f"{redact_urls(str(data['message']))}[/red]"
+                    )

@@ -1310,3 +1310,141 @@ def test_an_existing_file_can_be_replaced_without_fchmod(
     part.replace(existing)
 
     assert existing.read_bytes() == b"new"
+
+
+def test_retry_info_at_the_top_of_a_retry_has_the_previous_failure() -> None:
+    from deweypy.download.retries import async_retrying, get_retry_info, sync_retrying
+
+    first_error = httpx.ConnectError("refused")
+
+    def run_sync() -> BaseException | None:
+        seen: list[BaseException | None] = []
+        for attempt in sync_retrying(FAST_RETRIES):
+            with attempt:
+                attempt_num, previous = get_retry_info(attempt.retry_state)
+                if attempt_num == 1:
+                    raise first_error
+                seen.append(previous)
+        return seen[0]
+
+    async def run_async() -> BaseException | None:
+        seen: list[BaseException | None] = []
+        async for attempt in async_retrying(FAST_RETRIES):
+            with attempt:
+                attempt_num, previous = get_retry_info(attempt.retry_state)
+                if attempt_num == 1:
+                    raise first_error
+                seen.append(previous)
+        return seen[0]
+
+    assert run_sync() is first_error
+    assert asyncio.run(run_async()) is first_error
+
+
+@respx.mock
+def test_sync_retry_message_says_why_and_how_long_it_waited(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tenacity.nap
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(tenacity.nap.time, "sleep", sleeps.append)
+    respx.get(LINK).mock(
+        side_effect=[
+            httpx.Response(503, headers={"Retry-After": "7"}),
+            httpx.Response(200, content=CONTENT),
+        ]
+    )
+
+    assert download_sync(tmp_path) is True
+
+    output = " ".join(capsys.readouterr().out.split())
+    assert sleeps == [7.0]
+    assert (
+        f"Retry 2/3 for {FILE_NAME}: HTTP 503 Service Unavailable "
+        "(after waiting 7s)" in output
+    )
+
+
+@respx.mock
+def test_async_retry_message_says_why_it_retried(tmp_path: Path) -> None:
+    respx.get(LINK).mock(
+        side_effect=[httpx.Response(503), httpx.Response(200, content=CONTENT)]
+    )
+    logs: list[Any] = []
+
+    assert download_many_async(
+        tmp_path, [(LINK, FILE_NAME, len(CONTENT))], logs=logs
+    ) == [True]
+
+    messages = " ".join(repr(log) for log in logs)
+    assert "HTTP 503 Service Unavailable (after waiting 0s)" in messages
+    assert "Unknown" not in messages
+
+
+def listing_denied_then_restored() -> respx.Route:
+    """The first run's refresh is denied (401); the second run's is allowed."""
+    respx.get(LINK).respond(403)
+    respx.get(FRESH_LINK).respond(200, content=CONTENT)
+    return respx.get(FILES_URL).mock(
+        side_effect=[
+            files_page(LINK),
+            httpx.Response(401),
+            files_page(LINK),
+            files_page(FRESH_LINK),
+        ]
+    )
+
+
+@respx.mock
+def test_sync_run_after_a_denied_refresh_fetches_the_listing_again(
+    full_download_setup: Path,
+) -> None:
+    listing = listing_denied_then_restored()
+    downloader = DatasetDownloader("some-dataset")
+    downloader.retry_config = FAST_RETRIES
+
+    downloader.download()
+    assert downloader.last_summary is not None
+    assert downloader.last_summary.failed_file_names == (FILE_NAME,)
+
+    downloader.download()
+    assert downloader.last_summary.failed_file_names == ()
+    assert listing.call_count == 4
+
+
+@respx.mock
+def test_async_run_after_a_denied_refresh_fetches_the_listing_again(
+    full_download_setup: Path,
+) -> None:
+    listing = listing_denied_then_restored()
+    downloader = AsyncDatasetDownloader("some-dataset", folder_name="out")
+    downloader.retry_config = FAST_RETRIES
+
+    with pytest.raises(BaseExceptionGroup):
+        asyncio.run(downloader.download_all())
+
+    asyncio.run(downloader.download_all())
+    assert listing.call_count == 4
+    [saved] = (full_download_setup / "out").rglob(FILE_NAME)
+    assert saved.read_bytes() == CONTENT
+
+
+def test_403_detail_is_printed_without_url_secrets() -> None:
+    from deweypy.download.errors import potentially_augment_error
+
+    request = httpx.Request("GET", LINK)
+    for key in ("detail", "message"):
+        response = httpx.Response(
+            403, json={key: f"Link expired: {LINK}"}, request=request
+        )
+        printed: list[str] = []
+        potentially_augment_error(
+            httpx.HTTPStatusError("denied", request=request, response=response),
+            outputter=printed.append,
+        )
+        [line] = printed
+        assert "Link expired: https://downloads.deweydata.io/<redacted>" in line
+        assert_no_secret(line)
