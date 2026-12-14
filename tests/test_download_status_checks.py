@@ -1312,6 +1312,40 @@ def test_an_existing_file_can_be_replaced_without_fchmod(
     assert existing.read_bytes() == b"new"
 
 
+def test_windows_never_makes_the_temporary_file_read_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # From Python 3.13, Windows has an `os.fchmod` that sets the read-only
+    # attribute, and a read-only file can't be removed there.
+    existing = tmp_path / "data.csv"
+    existing.write_bytes(b"old")
+    existing.chmod(0o444)
+    part = tmp_path / "data.part"
+    calls: list[int] = []
+    monkeypatch.setattr(os, "fchmod", lambda fd, mode: calls.append(mode))
+    monkeypatch.setattr(
+        "deweypy.download.links._can_set_permission_bits",
+        lambda: False,
+    )
+
+    with open(part, "wb", opener=partial_file_opener(existing)) as f:
+        f.write(b"new")
+
+    assert calls == []
+    assert stat.S_IMODE(part.stat().st_mode) & stat.S_IWUSR
+
+
+def test_can_set_permission_bits_is_off_on_windows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from deweypy.download import links
+
+    monkeypatch.setattr(links.os, "fchmod", lambda fd, mode: None, raising=False)
+    assert links._can_set_permission_bits() is (os.name != "nt")
+    monkeypatch.setattr(links.os, "name", "nt")
+    assert links._can_set_permission_bits() is False
+
+
 def test_retry_info_at_the_top_of_a_retry_has_the_previous_failure() -> None:
     from deweypy.download.retries import async_retrying, get_retry_info, sync_retrying
 

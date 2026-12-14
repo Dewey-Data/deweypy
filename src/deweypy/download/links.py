@@ -110,6 +110,16 @@ def partial_file_path[P: PurePath](path: P) -> P:
     return path.with_name(f".deweypy-{uuid.uuid4().hex}.part")
 
 
+def _can_set_permission_bits() -> bool:
+    """Whether the temporary file should take the replaced file's mode.
+
+    Windows has no `os.fchmod` before Python 3.13, and no permission bits that
+    matter here. From 3.13 it has one that sets the read-only attribute, which
+    would stop the temporary file from being removed, so it isn't used there.
+    """
+    return os.name != "nt" and hasattr(os, "fchmod")
+
+
 def partial_file_opener(
     path: str | os.PathLike[str],
 ) -> Callable[[str, int], int]:
@@ -136,9 +146,7 @@ def partial_file_opener(
             return os.open(file, flags, 0o666)
         # Owner-only until the exact mode is set, so the umask can't widen it.
         fd = os.open(file, flags, 0o600)
-        # Windows has no `os.fchmod` before Python 3.13, and no permission bits that
-        # matter here.
-        if not hasattr(os, "fchmod"):
+        if not _can_set_permission_bits():
             return fd
         try:
             os.fchmod(fd, existing_mode)
