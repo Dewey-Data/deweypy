@@ -31,7 +31,6 @@ example:
 
 ```bash
 source .venv/bin/activate
-python -m deweypy hello
 python -m deweypy --help
 ```
 
@@ -67,7 +66,10 @@ with backticks, e.g. Set `some_var` to the result of, ..., etc.
 
 ### Printing and Logging
 
-For now, please do `from rich import print as rprint` and use `rprint` for everything.
+For now, please do `from rich import print as rprint` and use `rprint` for all output.
+The async download workers in `src/deweypy/download/asynchronous.py` are the
+exception: they put a `MessageLog` on the log queue, and the logging thread prints it
+with `rprint`.
 Don't print unecessarily; but rather just the main important stuff. Don't use logging
 either.
 
